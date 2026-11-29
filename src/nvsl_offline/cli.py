@@ -5,6 +5,7 @@ import json
 
 import cv2
 
+from .avi_recovery import AviDecodeGap
 from .background import BackgroundConfig
 from .detection import DetectionConfig
 from .pipeline import audit, inspect, track
@@ -22,6 +23,8 @@ def parser():
     a.add_argument("--quantile", type=float, default=.8)
     a.add_argument("--noise-floor", type=float, default=3)
     a.add_argument("--noise-smoothing", type=float, default=3)
+    a.add_argument("--decode-gap", nargs=4, metavar=("START", "STOP", "RESUME_PACKET_POS", "SHA256"),
+                   help="Verified H.264 AVI recovery gap, using zero-based half-open saved-frame bounds")
     a.add_argument("--hash-video", action="store_true", help="Read video bytes again to record SHA-256")
     a.add_argument("--trx", help="Explicit original trajectory path when sidecar discovery is ambiguous")
     a.add_argument("--data", help="Explicit original experiment metadata path")
@@ -92,9 +95,14 @@ def main(argv=None):
             print(json.dumps(compare(**settings), indent=2))
             return
         if args.command == "audit":
+            gap = None
+            if args.decode_gap:
+                start, stop, resume, digest = args.decode_gap
+                gap = AviDecodeGap(int(start), int(stop), int(resume), digest)
             result = audit(args.video, args.output, layout=args.layout, margin=args.sidewall_margin,
                            samples=args.samples, config=BackgroundConfig(args.quantile, args.noise_floor,
-                           args.noise_smoothing), hash_video=args.hash_video, trx=args.trx, data=args.data)
+                           args.noise_smoothing), hash_video=args.hash_video, trx=args.trx, data=args.data,
+                           decode_gap=gap)
             print(json.dumps(dict(output=args.output, decoded_frames=result["decoded_frames"],
                                   decode_seconds=result["decode_seconds"]), indent=2))
             return

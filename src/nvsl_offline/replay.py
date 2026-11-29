@@ -459,6 +459,8 @@ def compare(companion, *, video=None, original=None, data=None, layout=None, lab
             output=None, snapshot=None, snapshot_dir="runs/comparison-snapshots"):
     comparison = Comparison.load(companion, video=video, original=original, data=data,
                                  layout=layout, label=label)
+    if "decode_gap" in comparison.variant.raw.get("tracking_metadata", {}):
+        raise ValueError("Use inspect on the recovery audit for frame-aligned images from this AVI")
     first = parse_position(start, comparison.fps)
     stop = comparison.nframes if end is None else parse_position(end, comparison.fps)
     if not 0 <= first < stop <= comparison.nframes:

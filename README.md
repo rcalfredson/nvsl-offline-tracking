@@ -148,6 +148,17 @@ PYTHONPATH=src python -m nvsl_offline track runs/c51-baseline \
 python -m pytest -q
 ```
 
+For an H.264 AVI with an independently verified damaged interval, `audit`
+accepts `--decode-gap START STOP RESUME_PACKET_POS SHA256`. Use original
+zero-based frame numbers with an exclusive stop, the byte offset of the
+resuming H.264 packet payload, and the SHA-256 of the exact source AVI.
+The gap must be bounded by independent IDR frames. This mode requires
+FFmpeg and FFprobe. The audit estimates the background from readable frames
+and saves the gap in its manifest. Pass that audit directory to `track`
+as usual. The companion preserves the original frame count and timestamps
+and marks the gap missing. Use `inspect` for frame-aligned overlays from
+the recovery audit. The ordinary playback command uses a different decoder.
+
 An experimental lighting correction is available on `inspect` and `track` with
 `--illumination global_offset` (default: `none`). It estimates a shared additive
 brightness change from spatially distributed chamber pixels, adjusts the stored

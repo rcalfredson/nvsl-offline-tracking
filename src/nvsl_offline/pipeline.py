@@ -21,6 +21,7 @@ from . import __version__
 from .background import Background, BackgroundConfig
 from .detection import DetectionConfig, detect
 from .recording import Calibration, FIELDS, Recording, identity, json_write
+from .avi_recovery import AviDecodeGap
 from .video import decode_samples, frames, probe
 
 
@@ -55,18 +56,22 @@ def create_run(path):
 
 
 def audit(video, output, *, layout, margin=24, samples=129, config=BackgroundConfig(),
-          hash_video=False, trx=None, data=None):
+          hash_video=False, trx=None, data=None, decode_gap=None):
     config.validate()
     rec = Recording.load(video, trx=trx, data=data)
     info = probe(rec.video)
     cal = Calibration.from_recording(rec, info.width, info.height, layout=layout, margin=margin)
     if rec.shape[1] < 3 or samples < 3:
         raise ValueError("Background estimation needs at least three saved frames and samples")
-    sources = rec.sources(hash_video=hash_video)
+    sources = rec.sources(hash_video=hash_video or decode_gap is not None)
+    if decode_gap is not None:
+        decode_gap.expected_decoded_frames(rec.shape[1])
+        if sources["video"]["sha256"] != decode_gap.video_sha256:
+            raise ValueError("Source AVI SHA-256 differs from the decode gap plan")
     out = create_run(output)
     try:
         decoded = decode_samples(rec.video, expected_frames=rec.shape[1], count=samples,
-                                 sample_path=out/"samples.npy")
+                                 sample_path=out/"samples.npy", decode_gap=decode_gap)
         sample_stack = np.load(out/"samples.npy", mmap_mode="r", allow_pickle=False)
         start = time.monotonic()
         background = Background.fit(sample_stack, config)
@@ -84,6 +89,8 @@ def audit(video, output, *, layout, margin=24, samples=129, config=BackgroundCon
                         limitations=["Layout and sidewall margins require visual confirmation.",
                                      "Temporal MAD includes illumination drift; it is not pure sensor noise.",
                                      "Background estimates are unvalidated and may contain stationary bodies."])
+        if decode_gap is not None:
+            manifest["decode_gap"] = asdict(decode_gap)
         json_write(out/"manifest.json", manifest)
         return manifest
     except Exception as exc:
@@ -107,6 +114,17 @@ def load_run(path):
             (background.median, background.estimate, background.noise)) or np.any(background.noise <= 0)):
         raise ValueError("Invalid background arrays")
     return rec, manifest, background, Calibration(**manifest["calibration"])
+
+
+def audited_decode_gap(manifest, nframes):
+    if "decode_gap" not in manifest:
+        return None
+    gap = AviDecodeGap(**manifest["decode_gap"])
+    if (manifest["sources"]["video"].get("sha256") != gap.video_sha256
+            or manifest["decoded_frames"] != gap.expected_decoded_frames(nframes)
+            or any(gap.start <= index < gap.stop for index in manifest["sample_indices"])):
+        raise ValueError("Decode gap does not match the completed audit")
+    return gap
 
 
 def write_image(path, image):
@@ -169,6 +187,9 @@ def inspect(run, output, *, indices, configs):
     indices = sorted(set(indices))
     if not indices or indices[0] < 0 or indices[-1] >= rec.shape[1]:
         raise ValueError("Review frames must be nonempty saved-frame indices inside the recording")
+    gap = audited_decode_gap(manifest, rec.shape[1])
+    if gap is not None and any(gap.start <= index < gap.stop for index in indices):
+        raise ValueError("Review frame is inside the audited decode gap")
     for config in configs:
         config.validate()
     if len({c.mode for c in configs}) != len(configs):
@@ -176,7 +197,8 @@ def inspect(run, output, *, indices, configs):
     out = create_run(output)
     rows, candidates, annotations = [], [], []
     wanted = set(indices)
-    for index, frame in frames(rec.video):
+    stream = frames(rec.video) if gap is None else frames(rec.video, decode_gap=gap)
+    for index, frame in stream:
         if index not in wanted:
             if index > indices[-1]:
                 break
@@ -251,9 +273,18 @@ def track(run, output, *, config=DetectionConfig(), exclude_slots=()):
     shape_codes = {"missing": 0, "box": 1, "weighted_moments": 2, "box_fallback": 3, "core_weighted_moments": 4}
     reason_codes = {"accepted": 0, "no_candidate": 1, "ambiguous": 2, "truncated": 3,
                     "excluded": 4, "no_core": 5, "low_concentration": 6}
+    gap = audited_decode_gap(manifest, rec.shape[1])
+    expected_decoded = rec.shape[1]
+    if gap is not None:
+        expected_decoded = gap.expected_decoded_frames(rec.shape[1])
+        reason_codes["undecodable_frame"] = len(reason_codes)
+        reasons[:, gap.start:gap.stop] = reason_codes["undecodable_frame"]
+        illumination_offsets[gap.start:gap.stop] = np.nan
+        illumination_tile_mad[gap.start:gap.stop] = np.nan
     start = last_report = time.monotonic()
     decoded = 0
-    for index, frame in frames(rec.video):
+    stream = frames(rec.video) if gap is None else frames(rec.video, decode_gap=gap)
+    for index, frame in stream:
         if index >= rec.shape[1]:
             raise ValueError("Video grew beyond audited length")
         decoded += 1
@@ -275,10 +306,10 @@ def track(run, output, *, config=DetectionConfig(), exclude_slots=()):
             status[slot, index] = 1 if np.isnan(rec.arrays["x"][slot, index]) else 0
         now = time.monotonic()
         if now-last_report >= 15:
-            print(f"Detected {decoded}/{rec.shape[1]} saved frames", flush=True)
+            print(f"Detected {decoded}/{expected_decoded} readable frames", flush=True)
             last_report = now
-    if decoded != rec.shape[1]:
-        raise ValueError(f"Video ended at {decoded}, expected {rec.shape[1]}; no companion written")
+    if decoded != expected_decoded:
+        raise ValueError(f"Video ended at {decoded}, expected {expected_decoded}; no companion written")
     assert_sources(manifest["sources"])
     changed = np.zeros(rec.shape, bool)
     common = np.isfinite(arrays["x"]) & np.isfinite(rec.arrays["x"])
@@ -301,6 +332,8 @@ def track(run, output, *, config=DetectionConfig(), exclude_slots=()):
         illumination_convention="one value per saved frame; additive background offset in gray levels; tile MAD is spatial disagreement, not calibrated uncertainty",
         uncertainty_calibrated=False, position_uncertainty_px=None,
         shape_uncertainty_px=None, orientation_uncertainty_deg=None))
+    if gap is not None:
+        payload["tracking_metadata"]["decode_gap"] = asdict(gap)
     output.parent.mkdir(parents=True, exist_ok=True)
     # Publish a complete file atomically, without replacing a concurrently created
     # destination. A failed serialization leaves no apparent companion trajectory.
