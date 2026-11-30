@@ -1,4 +1,4 @@
-"""Train and review a single-frame backup for missing saved offline centers."""
+"""Train and review a center backup for missing saved offline positions."""
 
 import argparse
 from collections import Counter
@@ -56,6 +56,7 @@ class Target:
     original: tuple | None
     offline: tuple | None
     offline_reason: str
+    nframes: int
     truth: tuple | None = None
     pixels: np.ndarray | None = None
     candidate: tuple | None = None
@@ -93,7 +94,7 @@ def read_targets(selection, labels=None):
                       if comp.reasons is not None else "")
             targets[index] = Target(row, roi,
                                     source_center(comp.original, fly, frame),
-                                    source_center(comp.variant, fly, frame), reason)
+                                    source_center(comp.variant, fly, frame), reason, comp.nframes)
     if labels is not None:
         if not labels.is_file():
             raise ValueError(f"Missing labels CSV: {labels}")
@@ -107,15 +108,21 @@ def read_targets(selection, labels=None):
     return targets, sources
 
 
-def pixel_crops(targets):
+def pixel_crops(targets, context_step=0):
+    offsets = (-context_step, 0, context_step) if context_step else (0,)
     order = sorted(targets, key=lambda t: (t.row["video"], int(t.row["frame"])))
     for video, group in groupby(order, key=lambda t: t.row["video"]):
         reader = FrameReader(video)
         try:
             for target in group:
-                frame = reader.read(int(target.row["frame"]))
+                frame = int(target.row["frame"])
                 left, top, right, bottom = target.roi
-                yield target, cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+                crops = []
+                for offset in offsets:
+                    index = min(max(frame + offset, 0), target.nframes - 1)
+                    image = reader.read(index)
+                    crops.append(cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY))
+                yield target, np.stack(crops)
         finally:
             reader.close()
 
@@ -131,7 +138,7 @@ def init_torch(threads, seed):
     return torch
 
 
-def build_model(torch):
+def build_model(torch, context_step=0):
     nn = torch.nn
 
     def block(in_channels, out_channels):
@@ -165,17 +172,27 @@ def build_model(torch):
                                 for feature in (layer.mean((-2, -1)), layer.amax((-2, -1)))], dim=1)
             return self.center(decoded)[0, 0], self.localizable(pooled).squeeze()
 
-    return CenterUNet()
+    model = CenterUNet()
+    if context_step:
+        # Start each experiment with the same target-frame predictor.
+        target_conv = model.high[0]
+        context_conv = nn.Conv2d(3, 8, 3, padding=1)
+        with torch.no_grad():
+            context_conv.weight.zero_()
+            context_conv.weight[:, 1:2].copy_(target_conv.weight)
+            context_conv.bias.copy_(target_conv.bias)
+        model.high[0] = context_conv
+    return model
 
 
 def image_tensor(torch, target):
-    return torch.from_numpy(target.pixels)[None, None].float().div_(255)
+    return torch.from_numpy(target.pixels)[None].float().div_(255)
 
 
 def heatmap_target(torch, target):
     left, top, _, _ = target.roi
     x, y = target.truth
-    height, width = target.pixels.shape
+    height, width = target.pixels.shape[-2:]
     dx = torch.arange(width, dtype=torch.float32) - (x - left)
     dy = torch.arange(height, dtype=torch.float32) - (y - top)
     heatmap = torch.exp(-(dy[:, None].square() + dx.square()) / (2 * SIGMA_PX**2))
@@ -209,11 +226,11 @@ def fit(torch, model, targets, epochs, seed):
     return history
 
 
-def infer(torch, model, targets):
+def infer(torch, model, targets, context_step=0):
     model.eval()
     pending = [target for target in targets if target.offline is None and target.score is None]
     with torch.inference_mode():
-        for target, pixels in pixel_crops(pending):
+        for target, pixels in pixel_crops(pending, context_step):
             target.pixels = pixels
             heat, score = model(image_tensor(torch, target))
             y, x = divmod(int(heat.argmax()), heat.shape[1])
@@ -325,23 +342,25 @@ def train(args, torch):
     if {t.truth is not None for t in training} != {False, True}:
         raise ValueError("Training needs visible centers and at least one no_fly or unclear manual label")
     out = create_run(args.output)
-    for target, pixels in pixel_crops(training):
+    for target, pixels in pixel_crops(training, args.context_step):
         target.pixels = pixels
-    model = build_model(torch)
+    model = build_model(torch, args.context_step)
     history = fit(torch, model, training, args.epochs, args.seed)
     validation = [t for t in groups["validation"] if t.status]
-    infer(torch, model, validation)
+    infer(torch, model, validation, args.context_step)
     threshold, calibration = choose_threshold(validation, args.radius_px)
-    infer(torch, model, targets)
+    infer(torch, model, targets, args.context_step)
     assert_sources(inputs)
-    torch.save(dict(version=MODEL_VERSION, state=model.state_dict(), threshold=threshold),
+    torch.save(dict(version=MODEL_VERSION, state=model.state_dict(), threshold=threshold,
+                    context_step=args.context_step),
                out / "checkpoint.pt")
     write_review(out, targets, threshold)
     summary = dict(
         producer=producer(), torch_version=str(torch.__version__), model_version=MODEL_VERSION,
         **inputs,
         sources=sources, seed=args.seed, threads=args.threads, epochs=args.epochs, loss=history,
-        sigma_px=SIGMA_PX, radius_px=args.radius_px, threshold=threshold, calibration=calibration,
+        context_step=args.context_step, sigma_px=SIGMA_PX, radius_px=args.radius_px,
+        threshold=threshold, calibration=calibration,
         metrics={split: summarize(group, threshold, args.radius_px) for split, group in groups.items()},
     )
     json_write(out / "summary.json", summary)
@@ -353,14 +372,16 @@ def predict(args, torch):
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     if state["version"] != MODEL_VERSION:
         raise ValueError("Checkpoint version does not match this pilot")
-    model = build_model(torch)
+    context_step = state.get("context_step", 0)
+    model = build_model(torch, context_step)
     model.load_state_dict(state["state"])
-    infer(torch, model, targets)
+    infer(torch, model, targets, context_step)
     out = create_run(args.output)
     write_review(out, targets, state["threshold"])
     json_write(out / "summary.json", dict(checkpoint=identity(args.checkpoint, content_hash=True),
                                           selection=identity(args.selection, content_hash=True),
-                                          sources=sources, threshold=state["threshold"]))
+                                          sources=sources, context_step=context_step,
+                                          threshold=state["threshold"]))
     print(f"Results in {out}")
 
 
@@ -371,6 +392,8 @@ def main():
     train_parser.add_argument("--labels", required=True, type=Path)
     train_parser.add_argument("--epochs", type=int, default=12)
     train_parser.add_argument("--radius-px", type=float, default=10.)
+    train_parser.add_argument("--context-step", type=int, default=0,
+                              help="Use frames this many saved indices before and after the target; 0 uses the target alone")
     predict_parser = commands.add_parser("predict", help="Apply a saved model to a selection CSV")
     predict_parser.add_argument("--checkpoint", required=True, type=Path)
     for command in (train_parser, predict_parser):
@@ -382,6 +405,8 @@ def main():
     if args.threads < 1 or (args.command == "train" and
                             (args.epochs < 1 or not math.isfinite(args.radius_px) or args.radius_px <= 0)):
         parser.error("Threads, epochs and localization radius must be positive and finite")
+    if args.command == "train" and args.context_step < 0:
+        parser.error("Context step must be nonnegative")
     try:
         torch = init_torch(args.threads, args.seed)
         (train if args.command == "train" else predict)(args, torch)

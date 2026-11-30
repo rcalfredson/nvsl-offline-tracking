@@ -3,9 +3,12 @@
 import csv
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 
 from test_replay import pair
+from nvsl_offline.replay import FrameReader
 
 
 @pytest.fixture
@@ -19,7 +22,7 @@ def pilot(monkeypatch):
 def test_validation_threshold_recovers_only_eligible_centers(pilot):
     def target(status, score, candidate, offline=None):
         truth = (20, 30) if status == "visible" else None
-        return pilot.Target({"status": status}, (0, 0, 50, 50), None, offline, "",
+        return pilot.Target({"status": status}, (0, 0, 50, 50), None, offline, "", 1,
                             truth=truth, candidate=candidate, score=score)
 
     good = target("visible", 0.80, (21, 31))
@@ -56,3 +59,22 @@ def test_recording_cannot_appear_in_multiple_splits(pilot, pair, tmp_path):
             writer.writerow([companion, 0, frame, split, comparison.original.video, "no_fly", "", ""])
     with pytest.raises(ValueError, match="assign every target to one"):
         pilot.read_targets(selection, labels)
+
+
+def test_context_is_ordered_and_clamped_at_recording_edges(pilot, pair, tmp_path):
+    comparison, companion, _ = pair
+    selection = tmp_path / "selection.csv"
+    selection.write_text(
+        f"companion,fly,frame\n{companion},0,0\n{companion},0,4\n{companion},0,8\n"
+    )
+    targets, _ = pilot.read_targets(selection)
+    expected_frames = [(0, 0, 3), (1, 4, 7), (5, 8, 8)]
+    reader = FrameReader(comparison.original.video)
+    try:
+        for (target, stack), frames in zip(pilot.pixel_crops(targets, 3), expected_frames, strict=True):
+            left, top, right, bottom = target.roi
+            for crop, index in zip(stack, frames, strict=True):
+                expected = cv2.cvtColor(reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+                np.testing.assert_array_equal(crop, expected)
+    finally:
+        reader.close()

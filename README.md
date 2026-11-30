@@ -192,6 +192,33 @@ PYTHONPATH=src python scripts/learned_center_pilot.py predict SELECTION.csv \
   --checkpoint CHECKPOINT.pt --output runs/NEW
 ```
 
+### Comparing neighboring frames
+
+`--context-step N` supplies grayscale crops from saved frames
+`frame - N`, `frame`, and `frame + N` as three input channels. At a
+recording boundary the closest saved frame is repeated. Only the target
+frame needs a manual label. All three models use the same seeded
+initialization for the target-frame weights. The neighboring channels
+start with zero weights. The default `--context-step 0` uses the target alone.
+Each run calibrates its own cutoff on the same validation split. Prediction
+reads the spacing from the saved checkpoint.
+
+Run these commands in the PyTorch environment used for the single-frame
+pilot. The two settings compare adjacent images with images 15 saved frames
+away, about two seconds on either side at 7.5 saved frames per second.
+
+```bash
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --context-step 1 --output runs/learned-center-pilot/context-adjacent
+
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --context-step 15 --output runs/learned-center-pilot/context-spaced
+```
+
 To regenerate the batch in a fresh directory, run the following command.
 It groups recordings by acquisition date and reserves the July 20 c31 and
 July 25 c51 cases for evaluation. It reuses existing manual labels with their
