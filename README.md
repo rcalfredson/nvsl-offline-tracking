@@ -2,8 +2,9 @@
 
 Independent, experimental classical fly detection for four-slot large-chamber
 recordings. Uses NumPy and OpenCV; no runtime imports or assets from `reference/`.
-Measurements remain in saved-video pixel coordinates. No interpolation, motion
-prediction, cross-frame association, or learned model is used.
+Measurements remain in saved-video pixel coordinates. Classical detection runs
+frame by frame and leaves unresolved positions as NaN. A separate learned-center
+pilot is described below.
 
 The implementation provides four commands:
 
@@ -128,7 +129,86 @@ Rerun the same command with the same selection and output to resume at the
 first unlabeled row. An empty `status` means pending, while `no_fly` and
 `unclear` are explicit labels. Use one annotation session per output CSV.
 
-Example for the reviewed 39 mm large-chamber recording:
+## Learned center backup pilot
+
+The pilot reads a saved offline companion and attempts a center only for
+selected frames with a missing offline position. Each input is one
+native-resolution chamber slot from `compare`, including the calibrated
+sidewall margin.
+The small single-frame U-Net takes raw grayscale pixels scaled to [0, 1].
+Its full-resolution heatmap is supervised by a 3-pixel Gaussian around
+each manually marked body center. A separate score learns whether the
+intended fly can be localized. Absent and unclear frames contribute to
+the score loss only. Centers map back to the saved frame by adding the
+crop origin. The pilot writes a checkpoint and review CSV under `runs/`.
+
+Open the prepared selection from the repository root in a desktop terminal.
+Click a visible fly's body center, use `a` when the intended fly is absent,
+and `u` when its identity or center is unclear. Tracker overlays start
+hidden. Finish labels before opening the pilot predictions for review.
+
+```bash
+PYTHONPATH=src /home/tracking/miniconda3/envs/analysis3.13/bin/python \
+  scripts/annotate_benchmark.py runs/learned-center-pilot/benchmark/selection.csv \
+  --output runs/learned-center-pilot/benchmark/labels.csv
+```
+
+Once you've added labels, rerun the fit from the same seed with the updated
+CSV. Use a fresh output directory for each run. For a separate training
+environment, the optional install is `python -m pip install -e '.[learned]'`.
+
+```bash
+PYTHONPATH=src /home/tracking/miniconda3/envs/py3.13-torch/bin/python \
+  scripts/learned_center_pilot.py train runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --output runs/learned-center-pilot/after-annotation
+```
+
+`summary.json` compares the saved real-time tracker, the saved offline
+companion and the offline result with backup on the same manual labels.
+It reports median and 90th-percentile errors for returned centers, a
+localization count within 10 saved pixels with all labeled visible frames
+as the denominator, and returned-center counts for `no_fly` and `unclear`
+separately. The offline-missing subset measures the backup's contribution.
+For that subset the threshold retains as many validation centers within
+10 pixels as possible with zero accepted absent or unclear validation
+examples. If calibration lacks either class or no correct recovery meets that
+criterion, the checkpoint abstains on every gap.
+The localizability score can be high even when the heatmap picks the wrong
+feature. On the labeled pilot, the backup recovered all 12 sampled c51
+gaps within 10 pixels and returned the upper well rim for all 12 sampled
+c31 dark-wall gaps. Use the saved predictions for review.
+
+`review.csv` is keyed by source video, zero-based physical slot (`fly`),
+and zero-based saved frame (`frame`). It includes the two saved centers,
+the manual status, the offline rejection reason, the candidate and
+localizability score on gaps, and the accepted backup center if available.
+Pending rows appear in the CSV and contribute no accuracy metrics.
+To apply a checkpoint to another annotator-style selection, use the same
+PyTorch environment from the repository root.
+
+```bash
+PYTHONPATH=src python scripts/learned_center_pilot.py predict SELECTION.csv \
+  --checkpoint CHECKPOINT.pt --output runs/NEW
+```
+
+To regenerate the batch in a fresh directory, run the following command.
+It groups recordings by acquisition date and reserves the July 20 c31 and
+July 25 c51 cases for evaluation. It reuses existing manual labels with their
+original benchmark companions and uses the loss inventory's companions for
+new recordings. Artifact and ambiguity tags identify frames to inspect.
+
+```bash
+PYTHONPATH=src /home/tracking/miniconda3/envs/analysis3.13/bin/python \
+  scripts/prepare_center_benchmark.py \
+  /home/tracking/code/YL/nvsl-analysis/exports/offline-frame-loss-review/trajectories.csv \
+  --manual-labels runs/agarose-ar-control-body-core/qa/benchmark_labels.csv \
+  --output runs/learned-center-pilot/benchmark-rebuilt
+```
+
+## Classical tracking example
+
+The following commands use the reviewed 39 mm large-chamber recording.
 
 ```bash
 PYTHONPATH=src python -m nvsl_offline audit \

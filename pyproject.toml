@@ -11,6 +11,7 @@ dependencies = ["numpy>=1.24", "opencv-python>=4.8"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+learned = ["torch>=2.6"]
 
 [project.scripts]
 nvsl-offline = "nvsl_offline.cli:main"
