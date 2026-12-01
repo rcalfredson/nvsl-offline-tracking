@@ -181,11 +181,11 @@ def read_targets(selection, labels=None, *, anchor_offsets=(), background_residu
 
 
 def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=False,
-                clip_residual=True):
+                clip_residual=True, *, reader_factory=None):
     offsets = (-context_step, 0, context_step) if context_step else (0,)
     order = sorted(targets, key=lambda t: (t.row["video"], int(t.row["frame"])))
     for video, group in groupby(order, key=lambda t: t.row["video"]):
-        reader = FrameReader(video)
+        reader = (reader_factory or FrameReader)(video)
         try:
             for target in group:
                 frame = int(target.row["frame"])

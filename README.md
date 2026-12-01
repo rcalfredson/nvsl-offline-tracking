@@ -303,6 +303,38 @@ PYTHONPATH=src python scripts/learned_center_pilot.py train \
   --report-every 1 --output runs/learned-center-pilot/gap-three-anchors-residual-unclipped
 ```
 
+### Evaluating a second pass across gap frames
+
+`scripts/evaluate_temporal_centers.py` compares the normal cutoff with a
+path through the frozen detector's top and alternate peaks. An alternate
+must be more than 20 pixels from the top peak. The path trades off heatmap
+rank, travel distance and speed, and abstention. It keeps the frame-level
+cutoff and only changes choices on offline gaps. It uses nearby offline
+anchors when an adjacent measurement supports them. With neither anchor,
+it considers the top peak only. Skipped frames stay blank.
+
+The command evaluates complete gaps up to 180 frames long. For longer
+gaps it links windows within 12 frames of each label, merging overlapping
+windows. The first pilot uses a 25-pixel-per-frame travel limit and a
+quadratic speed cost of 0.004, explored on the known playback clips.
+`frame-review.csv` records the center and anchor choices, and
+`summary.json` counts changes on manually labeled frames.
+
+```bash
+PYTHONPATH=src python scripts/evaluate_temporal_centers.py \
+  --checkpoint runs/learned-center-pilot/gap-three-anchors-residual-unclipped/checkpoint.pt \
+  --cutoff 0.9365968108177185 \
+  --batch runs/learned-center-pilot/benchmark/selection.csv \
+          runs/learned-center-pilot/benchmark/labels.csv \
+  --batch runs/learned-center-pilot/verifier-scout/selection.csv \
+          runs/learned-center-pilot/verifier-scout/labels.csv \
+  --batch runs/learned-center-pilot/verifier-hard-case-scout/selection.csv \
+          runs/learned-center-pilot/verifier-hard-case-scout/labels.csv \
+  --batch runs/learned-center-pilot/verifier-disagreement-scout/selection.csv \
+          runs/learned-center-pilot/verifier-disagreement-scout/labels.csv \
+  --output runs/learned-center-pilot/temporal-linking-pilot-speed
+```
+
 To regenerate the batch in a fresh directory, run the following command.
 It groups recordings by acquisition date and reserves the July 20 c31 and
 July 25 c51 cases for evaluation. It reuses existing manual labels with their
