@@ -61,6 +61,7 @@ class Target:
     pixels: np.ndarray | None = None
     candidate: tuple | None = None
     score: float | None = None
+    anchors: tuple[tuple[int | None, ...], tuple[int | None, ...]] = ((), ())
 
     @property
     def status(self):
@@ -71,7 +72,39 @@ class Target:
         return self.row.get("split", "")
 
 
-def read_targets(selection, labels=None):
+def measurement_frames(comp):
+    finite = np.isfinite(comp.variant.arrays["x"]) & np.isfinite(comp.variant.arrays["y"])
+    if comp.status is not None:
+        measured = [code for code, name in comp.status_names.items()
+                    if name in ("observed", "recovered")]
+        finite &= np.isin(comp.status, measured)
+    return [np.flatnonzero(slot) for slot in finite]
+
+
+def sample_anchor_side(frames, index, step, offsets):
+    """Sample measured frames outward from the nearest anchor, padding at the far edge."""
+    if not 0 <= index < len(frames):
+        return (None,) * len(offsets)
+    anchor = int(frames[index])
+    chosen = [anchor]
+    for offset in offsets[1:]:
+        target = anchor + step * offset
+        if step < 0:
+            index = max(0, min(index - 1, frames.searchsorted(target, side="right") - 1))
+        else:
+            index = min(len(frames) - 1, max(index + 1, frames.searchsorted(target)))
+        chosen.append(int(frames[index]))
+    return tuple(chosen)
+
+
+def gap_anchors(frames, target, offsets):
+    before = frames.searchsorted(target)
+    after = frames.searchsorted(target, side="right")
+    return (sample_anchor_side(frames, before - 1, -1, offsets),
+            sample_anchor_side(frames, after, 1, offsets))
+
+
+def read_targets(selection, labels=None, *, anchor_offsets=()):
     fields, rows = read_selection(selection)
     targets = [None] * len(rows)
     sources = []
@@ -80,6 +113,7 @@ def read_targets(selection, labels=None):
     order = sorted(enumerate(rows), key=lambda item: item[1]["companion"])
     for companion, group in groupby(order, key=lambda item: item[1]["companion"]):
         comp = Comparison.load(companion)
+        measured = measurement_frames(comp) if anchor_offsets else None
         sources.append(dict(**comp.original.sources(),
                             offline=identity(Path(companion), content_hash=True)))
         for index, row in group:
@@ -95,6 +129,8 @@ def read_targets(selection, labels=None):
             targets[index] = Target(row, roi,
                                     source_center(comp.original, fly, frame),
                                     source_center(comp.variant, fly, frame), reason, comp.nframes)
+            if measured is not None:
+                targets[index].anchors = gap_anchors(measured[fly], frame, anchor_offsets)
     if labels is not None:
         if not labels.is_file():
             raise ValueError(f"Missing labels CSV: {labels}")
@@ -108,7 +144,7 @@ def read_targets(selection, labels=None):
     return targets, sources
 
 
-def pixel_crops(targets, context_step=0):
+def pixel_crops(targets, context_step=0, anchor_offsets=()):
     offsets = (-context_step, 0, context_step) if context_step else (0,)
     order = sorted(targets, key=lambda t: (t.row["video"], int(t.row["frame"])))
     for video, group in groupby(order, key=lambda t: t.row["video"]):
@@ -116,13 +152,17 @@ def pixel_crops(targets, context_step=0):
         try:
             for target in group:
                 frame = int(target.row["frame"])
+                indices = [min(max(frame + offset, 0), target.nframes - 1) for offset in offsets]
+                if anchor_offsets:
+                    before, after = target.anchors
+                    indices = [*reversed(before), *indices, *after]
+                    indices = [frame if index is None else index for index in indices]
                 left, top, right, bottom = target.roi
-                crops = []
-                for offset in offsets:
-                    index = min(max(frame + offset, 0), target.nframes - 1)
+                crops = {}
+                for index in dict.fromkeys(indices):
                     image = reader.read(index)
-                    crops.append(cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY))
-                yield target, np.stack(crops)
+                    crops[index] = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+                yield target, np.stack([crops[index] for index in indices])
         finally:
             reader.close()
 
@@ -138,7 +178,7 @@ def init_torch(threads, seed):
     return torch
 
 
-def build_model(torch, context_step=0):
+def build_model(torch, context_step=0, anchor_offsets=()):
     nn = torch.nn
 
     def block(in_channels, out_channels):
@@ -173,20 +213,22 @@ def build_model(torch, context_step=0):
             return self.center(decoded)[0, 0], self.localizable(pooled).squeeze()
 
     model = CenterUNet()
-    if context_step:
+    channels = 1 + 2 * bool(context_step) + 2 * len(anchor_offsets)
+    if channels > 1:
         # Start each experiment with the same target-frame predictor.
         target_conv = model.high[0]
-        context_conv = nn.Conv2d(3, 8, 3, padding=1)
+        context_conv = nn.Conv2d(channels, 8, 3, padding=1)
         with torch.no_grad():
             context_conv.weight.zero_()
-            context_conv.weight[:, 1:2].copy_(target_conv.weight)
+            middle = channels // 2
+            context_conv.weight[:, middle:middle + 1].copy_(target_conv.weight)
             context_conv.bias.copy_(target_conv.bias)
         model.high[0] = context_conv
     return model
 
 
-def image_tensor(torch, target):
-    return torch.from_numpy(target.pixels)[None].float().div_(255)
+def image_tensor(torch, pixels):
+    return torch.from_numpy(pixels)[None].float().div_(255)
 
 
 def heatmap_target(torch, target):
@@ -199,7 +241,7 @@ def heatmap_target(torch, target):
     return heatmap.flatten() / heatmap.sum()
 
 
-def fit(torch, model, targets, epochs, seed):
+def fit(torch, model, targets, epochs, seed, *, report=None):
     # Equal total classification weight for each class despite sparse negatives.
     counts = Counter(target.truth is not None for target in targets)
     weights = {label: len(targets) / (2 * count) for label, count in counts.items()}
@@ -207,10 +249,11 @@ def fit(torch, model, targets, epochs, seed):
     rng = np.random.default_rng(seed)
     history = []
     for epoch in range(epochs):
+        model.train()
         total = 0.
         for index in rng.permutation(len(targets)):
             target = targets[index]
-            heat, score = model(image_tensor(torch, target))
+            heat, score = model(image_tensor(torch, target.pixels))
             visible = target.truth is not None
             loss = weights[visible] * torch.nn.functional.binary_cross_entropy_with_logits(
                 score, torch.tensor(float(visible)))
@@ -223,23 +266,27 @@ def fit(torch, model, targets, epochs, seed):
             total += loss.item()
         history.append(total / len(targets))
         print(f"epoch {epoch + 1}/{epochs} loss {history[-1]:.4f}", flush=True)
+        if report is not None:
+            report(epoch + 1)
     return history
 
 
-def infer(torch, model, targets, context_step=0):
+def score_crops(torch, model, crops):
     model.eval()
-    pending = [target for target in targets if target.offline is None and target.score is None]
     with torch.inference_mode():
-        for target, pixels in pixel_crops(pending, context_step):
-            target.pixels = pixels
-            heat, score = model(image_tensor(torch, target))
+        for target, pixels in crops:
+            heat, score = model(image_tensor(torch, pixels))
             y, x = divmod(int(heat.argmax()), heat.shape[1])
             left, top, _, _ = target.roi
             target.candidate = (left + x, top + y)
             target.score = float(score.sigmoid())
             if not math.isfinite(target.score) or not bool(heat.isfinite().all()):
                 raise ValueError(f"Nonfinite prediction at {target_key(target.row)}")
-            target.pixels = None
+
+
+def infer(torch, model, targets, **context):
+    pending = [target for target in targets if target.offline is None and target.score is None]
+    score_crops(torch, model, pixel_crops(pending, **context))
 
 
 def center_error(center, truth):
@@ -283,10 +330,15 @@ def review_rows(targets, threshold):
         backup = learned_center(target, threshold)
         decision = "offline_present" if target.offline is not None else (
             "accepted" if backup is not None else "abstained")
+        before, after = target.anchors
         row = dict(video=target.row["video"], fly=target.row["fly"], frame=target.row["frame"],
                    companion=target.row["companion"], split=target.split,
                    category=target.row.get("category", ""), status=target.status,
                    label_x=target.row.get("x", ""), label_y=target.row.get("y", ""),
+                   previous_anchor_frame=before[0] if before else None,
+                   next_anchor_frame=after[0] if after else None,
+                   previous_context_frames=" ".join(str(i) for i in before if i is not None),
+                   next_context_frames=" ".join(str(i) for i in after if i is not None),
                    offline_reason=target.offline_reason, decision=decision, localizable_score=target.score,
                    candidate_x=target.candidate[0] if target.candidate else None,
                    candidate_y=target.candidate[1] if target.candidate else None,
@@ -332,34 +384,69 @@ def write_review(out, targets, threshold):
     csv_write(out / "review.csv", rows, list(rows[0]))
 
 
+def validation_progress(validation, radius, epoch):
+    threshold, calibration = choose_threshold(validation, radius)
+    metrics = summarize(validation, threshold, radius)["offline_missing"]["backup"]
+    candidates_within = sum(t.truth is not None and center_error(t.candidate, t.truth) <= radius
+                            for t in validation if t.offline is None)
+    correct = metrics["visible_within_radius"]
+    wrong = metrics["visible_with_center"] - correct
+    cutoff = f"{threshold:.6g}" if threshold is not None else calibration["status"]
+    median = metrics["median_error_px"]
+    error = f"{median:.2f} px" if median is not None else "n/a"
+    print(f"  validation gaps | proposals within {radius:g} px {candidates_within}/{metrics['visible']} "
+          f"| recovered {correct}/{metrics['visible']} | accepted wrong {wrong} "
+          f"| absent accepted {metrics['no_fly_with_center']}/{metrics['no_fly']} "
+          f"| unclear accepted {metrics['unclear_with_center']}/{metrics['unclear']} "
+          f"| median accepted error {error} | cutoff {cutoff}", flush=True)
+    return dict(epoch=epoch, threshold=threshold, calibration=calibration,
+                candidates_within_radius=candidates_within, accepted_wrong=wrong, **metrics)
+
+
 def train(args, torch):
     selection, labels = args.selection.resolve(), args.labels.resolve()
     inputs = {name: identity(path, content_hash=True) for name, path in
               (("selection", selection), ("labels", labels), ("script", Path(__file__)))}
-    targets, sources = read_targets(selection, labels)
+    anchor_offsets = tuple(args.anchor_offsets or (0,)) if args.gap_context else ()
+    context = dict(context_step=args.context_step, anchor_offsets=anchor_offsets)
+    print("Loading selection and saved trajectories", flush=True)
+    targets, sources = read_targets(selection, labels, anchor_offsets=anchor_offsets)
     groups = {split: [t for t in targets if t.split == split] for split in SPLITS}
     training = [t for t in groups["train"] if t.status]
     if {t.truth is not None for t in training} != {False, True}:
         raise ValueError("Training needs visible centers and at least one no_fly or unclear manual label")
     out = create_run(args.output)
-    for target, pixels in pixel_crops(training, args.context_step):
+    validation = [t for t in groups["validation"] if t.status and t.offline is None]
+    print(f"Decoding {len(training)} training targets and {len(validation)} labeled validation gaps", flush=True)
+    for target, pixels in pixel_crops(training, **context):
         target.pixels = pixels
-    model = build_model(torch, args.context_step)
-    history = fit(torch, model, training, args.epochs, args.seed)
-    validation = [t for t in groups["validation"] if t.status]
-    infer(torch, model, validation, args.context_step)
+    validation_crops = list(pixel_crops(validation, **context))
+    model = build_model(torch, **context)
+    validation_history = []
+
+    def report(epoch):
+        if epoch % args.report_every == 0 or epoch == args.epochs:
+            score_crops(torch, model, validation_crops)
+            validation_history.append(validation_progress(validation, args.radius_px, epoch))
+
+    history = fit(torch, model, training, args.epochs, args.seed,
+                  report=report if args.report_every else None)
+    if not validation_history:
+        score_crops(torch, model, validation_crops)
     threshold, calibration = choose_threshold(validation, args.radius_px)
-    infer(torch, model, targets, args.context_step)
+    print("Scoring remaining gaps with the final model", flush=True)
+    infer(torch, model, targets, **context)
     assert_sources(inputs)
     torch.save(dict(version=MODEL_VERSION, state=model.state_dict(), threshold=threshold,
-                    context_step=args.context_step),
+                    gap_context=args.gap_context, **context),
                out / "checkpoint.pt")
     write_review(out, targets, threshold)
     summary = dict(
         producer=producer(), torch_version=str(torch.__version__), model_version=MODEL_VERSION,
         **inputs,
         sources=sources, seed=args.seed, threads=args.threads, epochs=args.epochs, loss=history,
-        context_step=args.context_step, sigma_px=SIGMA_PX, radius_px=args.radius_px,
+        gap_context=args.gap_context, **context, validation_history=validation_history,
+        sigma_px=SIGMA_PX, radius_px=args.radius_px,
         threshold=threshold, calibration=calibration,
         metrics={split: summarize(group, threshold, args.radius_px) for split, group in groups.items()},
     )
@@ -368,19 +455,20 @@ def train(args, torch):
 
 
 def predict(args, torch):
-    targets, sources = read_targets(args.selection.resolve())
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     if state["version"] != MODEL_VERSION:
         raise ValueError("Checkpoint version does not match this pilot")
-    context_step = state.get("context_step", 0)
-    model = build_model(torch, context_step)
+    anchor_offsets = state.get("anchor_offsets", (0,) if state.get("gap_context") else ())
+    context = dict(context_step=state.get("context_step", 0), anchor_offsets=anchor_offsets)
+    targets, sources = read_targets(args.selection.resolve(), anchor_offsets=anchor_offsets)
+    model = build_model(torch, **context)
     model.load_state_dict(state["state"])
-    infer(torch, model, targets, context_step)
+    infer(torch, model, targets, **context)
     out = create_run(args.output)
     write_review(out, targets, state["threshold"])
     json_write(out / "summary.json", dict(checkpoint=identity(args.checkpoint, content_hash=True),
                                           selection=identity(args.selection, content_hash=True),
-                                          sources=sources, context_step=context_step,
+                                          sources=sources, gap_context=bool(anchor_offsets), **context,
                                           threshold=state["threshold"]))
     print(f"Results in {out}")
 
@@ -393,7 +481,13 @@ def main():
     train_parser.add_argument("--epochs", type=int, default=12)
     train_parser.add_argument("--radius-px", type=float, default=10.)
     train_parser.add_argument("--context-step", type=int, default=0,
-                              help="Use frames this many saved indices before and after the target; 0 uses the target alone")
+                              help="Add neighbors this many saved indices from the target (0 omits them)")
+    train_parser.add_argument("--gap-context", action="store_true",
+                              help="Add the nearest offline measurement frame before and after the target")
+    train_parser.add_argument("--anchor-offsets", type=int, nargs="+", metavar="N",
+                              help="Saved-frame offsets outward from each gap anchor, starting at 0")
+    train_parser.add_argument("--report-every", type=int, default=0,
+                              help="Report validation metrics every N epochs and on the final epoch (0 disables)")
     predict_parser = commands.add_parser("predict", help="Apply a saved model to a selection CSV")
     predict_parser.add_argument("--checkpoint", required=True, type=Path)
     for command in (train_parser, predict_parser):
@@ -407,6 +501,12 @@ def main():
         parser.error("Threads, epochs and localization radius must be positive and finite")
     if args.command == "train" and args.context_step < 0:
         parser.error("Context step must be nonnegative")
+    if args.command == "train" and args.report_every < 0:
+        parser.error("Report interval must be nonnegative")
+    if args.command == "train" and args.anchor_offsets is not None:
+        offsets = args.anchor_offsets
+        if not args.gap_context or offsets[0] != 0 or offsets != sorted(set(offsets)):
+            parser.error("Anchor offsets require --gap-context and must start at 0 and strictly increase")
     try:
         torch = init_torch(args.threads, args.seed)
         (train if args.command == "train" else predict)(args, torch)

@@ -219,6 +219,57 @@ PYTHONPATH=src python scripts/learned_center_pilot.py train \
   --context-step 15 --output runs/learned-center-pilot/context-spaced
 ```
 
+### Using context from outside a gap
+
+`--gap-context` adds two grayscale crops from the same chamber slot. For a
+missing target, it looks back and forward to the closest frames with saved
+offline measurements. Where the companion has provenance, it uses observed
+and recovered measurements and skips interpolated positions. The model
+receives the images only. If a side has no usable frame, that channel repeats
+the target image. For training targets with a saved center, the same search
+looks strictly before and after the target as if just that frame were missing.
+
+Use the same benchmark to compare the two modes. The first uses only the
+target and the two frames found by the search. The second also includes
+the fixed ±15-frame crops from the previous experiment. Both runs keep
+the existing 12-epoch schedule and validation cutoff rule.
+
+```bash
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --gap-context --report-every 1 --output runs/learned-center-pilot/gap-anchors
+
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --gap-context --context-step 15 --report-every 1 \
+  --output runs/learned-center-pilot/gap-anchors-plus-spaced
+```
+
+To test more images from outside the gap, add `--anchor-offsets 0 2 5`.
+This samples the anchor and aims for frames two and five saved indices
+farther outward on each side. It advances to the next usable measurement
+at or beyond each offset. If no usable measurement reaches an offset,
+it uses the farthest usable image on that side. The run uses seven input channels,
+including the target.
+
+```bash
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --gap-context --anchor-offsets 0 2 5 --report-every 1 \
+  --output runs/learned-center-pilot/gap-three-anchors
+```
+
+`--report-every 1` prints training loss each epoch plus validation gap
+metrics for candidate accuracy before cutoff, accepted recoveries,
+accepted errors, and accepted absent or unclear frames. Validation
+metrics are also saved in `summary.json`. The final epoch supplies
+the saved model and cutoff. Held-out targets are scored at the end for
+`review.csv`, which includes the anchor frame indices and the selected
+context indices from nearest to farthest on each side.
+
 To regenerate the batch in a fresh directory, run the following command.
 It groups recordings by acquisition date and reserves the July 20 c31 and
 July 25 c51 cases for evaluation. It reuses existing manual labels with their

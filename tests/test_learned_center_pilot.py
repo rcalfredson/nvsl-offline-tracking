@@ -78,3 +78,44 @@ def test_context_is_ordered_and_clamped_at_recording_edges(pilot, pair, tmp_path
                 np.testing.assert_array_equal(crop, expected)
     finally:
         reader.close()
+
+
+def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(pilot, pair, tmp_path):
+    comparison, companion, _ = pair
+    selection = tmp_path / "selection.csv"
+    selection.write_text(
+        f"companion,fly,frame\n{companion},0,0\n{companion},0,5\n{companion},0,8\n"
+        f"{companion},1,5\n"
+    )
+    targets, _ = pilot.read_targets(selection, anchor_offsets=(0,))
+    # Frame 4 has a saved interpolated center and is skipped as an anchor.
+    assert [target.anchors for target in targets] == [
+        ((None,), (2,)), ((3,), (6,)), ((7,), (None,)), ((None,), (None,)),
+    ]
+    target = targets[1]
+    left, top, right, bottom = target.roi
+    _, stack = next(pilot.pixel_crops([target], context_step=2, anchor_offsets=(0,)))
+    reader = FrameReader(comparison.original.video)
+    try:
+        for crop, index in zip(stack, (3, 3, 5, 7, 6), strict=True):
+            expected = cv2.cvtColor(reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+            np.testing.assert_array_equal(crop, expected)
+    finally:
+        reader.close()
+    _, empty_stack = next(pilot.pixel_crops([targets[3]], anchor_offsets=(0,)))
+    np.testing.assert_array_equal(empty_stack[0], empty_stack[1])
+    np.testing.assert_array_equal(empty_stack[1], empty_stack[2])
+
+    offsets = (0, 1, 2)
+    targets, _ = pilot.read_targets(selection, anchor_offsets=offsets)
+    target = targets[1]
+    # The prior stack skips a missing frame and the next stack pads at the end.
+    assert target.anchors == ((3, 2, 0), (6, 7, 7))
+    _, stack = next(pilot.pixel_crops([target], anchor_offsets=offsets))
+    reader = FrameReader(comparison.original.video)
+    try:
+        for crop, index in zip(stack, (0, 2, 3, 5, 6, 7, 7), strict=True):
+            expected = cv2.cvtColor(reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+            np.testing.assert_array_equal(crop, expected)
+    finally:
+        reader.close()
