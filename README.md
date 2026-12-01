@@ -290,6 +290,19 @@ PYTHONPATH=src python scripts/learned_center_pilot.py train \
   --output runs/learned-center-pilot/gap-three-anchors-residual
 ```
 
+Add `--unclipped-residual` to preserve values beyond ±32 gray levels.
+The divisor stays at 32, so this changes only the values that would
+have been clipped. The checkpoint records the clipping mode. Existing
+residual checkpoints use the original clipped mode.
+
+```bash
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --gap-context --anchor-offsets 0 2 5 --background-residual --unclipped-residual \
+  --report-every 1 --output runs/learned-center-pilot/gap-three-anchors-residual-unclipped
+```
+
 To regenerate the batch in a fresh directory, run the following command.
 It groups recordings by acquisition date and reserves the July 20 c31 and
 July 25 c51 cases for evaluation. It reuses existing manual labels with their

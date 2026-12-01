@@ -150,5 +150,18 @@ def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(pilot, p
         reader.close()
     offset = pilot.global_offset(residual, [calibration.roi(slot) for slot in range(4)]).offset
     left, top, right, bottom = target.roi
-    expected = np.clip((residual[top:bottom, left:right]+offset)/pilot.RESIDUAL_SCALE, -1, 1)
-    np.testing.assert_array_equal(stack[-1], expected)
+    expected = (residual[top:bottom, left:right]+offset)/pilot.RESIDUAL_SCALE
+    np.testing.assert_array_equal(stack[-1], np.clip(expected, -1, 1))
+    _, unclipped = next(pilot.pixel_crops(
+        targets, anchor_offsets=(0,), background_residual=True, clip_residual=False
+    ))
+    np.testing.assert_array_equal(unclipped[:-1], stack[:-1])
+    np.testing.assert_array_equal(unclipped[-1], expected)
+
+    # The three changed pixels leave the frame-wide illumination offset at zero.
+    frame = np.full((32, 32, 3), 100, np.uint8)
+    frame[0, :3] = np.array([20, 84, 180], np.uint8)[:, None]
+    roi = (0, 0, 32, 32)
+    fixed = pilot.ResidualBackground(np.full((32, 32), 100, np.float32), (roi,))
+    np.testing.assert_array_equal(fixed.crop(frame, roi)[0, :3], [1, 0.5, -1])
+    np.testing.assert_array_equal(fixed.crop(frame, roi, clip=False)[0, :3], [2.5, 0.5, -2.5])

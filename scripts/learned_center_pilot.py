@@ -56,12 +56,13 @@ class ResidualBackground:
     estimate: np.ndarray
     rois: tuple
 
-    def crop(self, frame, roi):
+    def crop(self, frame, roi, *, clip=True):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         residual = self.estimate - gray
         offset = global_offset(residual, self.rois).offset
         left, top, right, bottom = roi
-        return np.clip((residual[top:bottom, left:right] + offset) / RESIDUAL_SCALE, -1, 1)
+        scaled = (residual[top:bottom, left:right] + offset) / RESIDUAL_SCALE
+        return np.clip(scaled, -1, 1) if clip else scaled
 
 
 def audited_background(comp):
@@ -179,7 +180,8 @@ def read_targets(selection, labels=None, *, anchor_offsets=(), background_residu
     return targets, sources
 
 
-def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=False):
+def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=False,
+                clip_residual=True):
     offsets = (-context_step, 0, context_step) if context_step else (0,)
     order = sorted(targets, key=lambda t: (t.row["video"], int(t.row["frame"])))
     for video, group in groupby(order, key=lambda t: t.row["video"]):
@@ -199,7 +201,7 @@ def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=
                     image = reader.read(index)
                     crops[index] = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
                     if background_residual and index == frame:
-                        residual = target.residual_background.crop(image, target.roi)
+                        residual = target.residual_background.crop(image, target.roi, clip=clip_residual)
                 channels = [crops[index] for index in indices]
                 if residual is not None:
                     channels = [crop.astype(np.float32) / 255 for crop in channels]
@@ -452,8 +454,9 @@ def train(args, torch):
     inputs = {name: identity(path, content_hash=True) for name, path in
               (("selection", selection), ("labels", labels), ("script", Path(__file__)))}
     anchor_offsets = tuple(args.anchor_offsets or (0,)) if args.gap_context else ()
-    context = dict(context_step=args.context_step, anchor_offsets=anchor_offsets,
-                   background_residual=args.background_residual)
+    model_options = dict(context_step=args.context_step, anchor_offsets=anchor_offsets,
+                         background_residual=args.background_residual)
+    context = dict(**model_options, clip_residual=not args.unclipped_residual)
     print("Loading selection and saved trajectories" + (" and audits" if args.background_residual else ""),
           flush=True)
     targets, sources = read_targets(selection, labels, anchor_offsets=anchor_offsets,
@@ -468,7 +471,7 @@ def train(args, torch):
     for target, pixels in pixel_crops(training, **context):
         target.pixels = pixels
     validation_crops = list(pixel_crops(validation, **context))
-    model = build_model(torch, **context)
+    model = build_model(torch, **model_options)
     validation_history = []
 
     def report(epoch):
@@ -507,11 +510,12 @@ def predict(args, torch):
         raise ValueError("Checkpoint version does not match this pilot")
     anchor_offsets = state.get("anchor_offsets", (0,) if state.get("gap_context") else ())
     background_residual = state.get("background_residual", False)
-    context = dict(context_step=state.get("context_step", 0), anchor_offsets=anchor_offsets,
-                   background_residual=background_residual)
+    model_options = dict(context_step=state.get("context_step", 0), anchor_offsets=anchor_offsets,
+                         background_residual=background_residual)
+    context = dict(**model_options, clip_residual=state.get("clip_residual", True))
     targets, sources = read_targets(args.selection.resolve(), anchor_offsets=anchor_offsets,
                                     background_residual=background_residual)
-    model = build_model(torch, **context)
+    model = build_model(torch, **model_options)
     model.load_state_dict(state["state"])
     infer(torch, model, targets, **context)
     out = create_run(args.output)
@@ -538,6 +542,8 @@ def main():
                               help="Saved-frame offsets outward from each gap anchor, starting at 0")
     train_parser.add_argument("--background-residual", action="store_true",
                               help="Add the target residual from the companion's saved background audit")
+    train_parser.add_argument("--unclipped-residual", action="store_true",
+                              help="Keep residual values beyond ±32 gray levels; requires --background-residual")
     train_parser.add_argument("--report-every", type=int, default=0,
                               help="Report validation metrics every N epochs and on the final epoch (0 disables)")
     predict_parser = commands.add_parser("predict", help="Apply a saved model to a selection CSV")
@@ -555,6 +561,8 @@ def main():
         parser.error("Context step must be nonnegative")
     if args.command == "train" and args.report_every < 0:
         parser.error("Report interval must be nonnegative")
+    if args.command == "train" and args.unclipped_residual and not args.background_residual:
+        parser.error("--unclipped-residual requires --background-residual")
     if args.command == "train" and args.anchor_offsets is not None:
         offsets = args.anchor_offsets
         if not args.gap_context or offsets[0] != 0 or offsets != sorted(set(offsets)):
