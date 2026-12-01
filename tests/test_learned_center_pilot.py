@@ -2,12 +2,14 @@
 
 import csv
 from pathlib import Path
+import pickle
 
 import cv2
 import numpy as np
 import pytest
 
 from test_replay import pair
+from nvsl_offline.pipeline import audit
 from nvsl_offline.replay import FrameReader
 
 
@@ -102,6 +104,7 @@ def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(p
             np.testing.assert_array_equal(crop, expected)
     finally:
         reader.close()
+
     _, empty_stack = next(pilot.pixel_crops([targets[3]], anchor_offsets=(0,)))
     np.testing.assert_array_equal(empty_stack[0], empty_stack[1])
     np.testing.assert_array_equal(empty_stack[1], empty_stack[2])
@@ -119,3 +122,33 @@ def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(p
             np.testing.assert_array_equal(crop, expected)
     finally:
         reader.close()
+
+
+def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(pilot, pair, tmp_path):
+    comparison, companion, payload = pair
+    selection = tmp_path / "selection.csv"
+    selection.write_text(f"companion,fly,frame\n{companion},0,5\n")
+    with pytest.raises(ValueError, match="requires a saved audit"):
+        pilot.read_targets(selection, background_residual=True)
+
+    path = tmp_path / "audit"
+    audit(comparison.original.video, path, layout="large2", margin=3, samples=3)
+    recording, manifest, background, calibration = pilot.load_run(path)
+    metadata = payload["tracking_metadata"]
+    metadata.update(audit=str(path), background_sha256=manifest["background_sha256"])
+    with companion.open("wb") as stream:
+        pickle.dump(payload, stream)
+    targets, sources = pilot.read_targets(selection, anchor_offsets=(0,), background_residual=True)
+    assert sources[0]["background"]["sha256"] == manifest["background_sha256"]
+    _, raw = next(pilot.pixel_crops(targets, anchor_offsets=(0,)))
+    target, stack = next(pilot.pixel_crops(targets, anchor_offsets=(0,), background_residual=True))
+    np.testing.assert_allclose(stack[:-1], raw.astype(np.float32)/255)
+    reader = FrameReader(recording.video)
+    try:
+        residual = background.residual(reader.read(5))
+    finally:
+        reader.close()
+    offset = pilot.global_offset(residual, [calibration.roi(slot) for slot in range(4)]).offset
+    left, top, right, bottom = target.roi
+    expected = np.clip((residual[top:bottom, left:right]+offset)/pilot.RESIDUAL_SCALE, -1, 1)
+    np.testing.assert_array_equal(stack[-1], expected)

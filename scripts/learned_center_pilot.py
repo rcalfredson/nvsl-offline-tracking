@@ -12,13 +12,15 @@ import cv2
 import numpy as np
 
 from annotate_benchmark import STATUSES, load_labels, read_selection
-from nvsl_offline.pipeline import assert_sources, create_run, csv_write, producer
+from nvsl_offline.illumination import global_offset
+from nvsl_offline.pipeline import assert_sources, create_run, csv_write, load_run, producer
 from nvsl_offline.recording import identity, json_write
 from nvsl_offline.replay import Comparison, FrameReader
 
 SPLITS = ("train", "validation", "evaluation")
 MODEL_VERSION = 1
 SIGMA_PX = 3.0
+RESIDUAL_SCALE = 32.0
 
 
 def acquisition_day(video):
@@ -50,6 +52,34 @@ def validate_label(label, roi):
 
 
 @dataclass
+class ResidualBackground:
+    estimate: np.ndarray
+    rois: tuple
+
+    def crop(self, frame, roi):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        residual = self.estimate - gray
+        offset = global_offset(residual, self.rois).offset
+        left, top, right, bottom = roi
+        return np.clip((residual[top:bottom, left:right] + offset) / RESIDUAL_SCALE, -1, 1)
+
+
+def audited_background(comp):
+    metadata = comp.variant.raw.get("tracking_metadata", {})
+    if not metadata.get("audit") or not metadata.get("background_sha256"):
+        raise ValueError(f"Background residual requires a saved audit for {comp.variant.trx_path}")
+    audit = Path(metadata["audit"])
+    recording, manifest, background, calibration = load_run(audit)
+    rois = tuple(comp.crop(slot) for slot in range(comp.original.shape[0]))
+    if (recording.video != comp.original.video
+            or metadata["background_sha256"] != manifest["background_sha256"]
+            or tuple(calibration.roi(slot) for slot in range(comp.original.shape[0])) != rois):
+        raise ValueError(f"Audit background does not match {comp.variant.trx_path}")
+    source = dict(path=str((audit / "background.npz").resolve()), sha256=manifest["background_sha256"])
+    return ResidualBackground(background.estimate, rois), source
+
+
+@dataclass
 class Target:
     row: dict
     roi: tuple
@@ -62,6 +92,7 @@ class Target:
     candidate: tuple | None = None
     score: float | None = None
     anchors: tuple[tuple[int | None, ...], tuple[int | None, ...]] = ((), ())
+    residual_background: ResidualBackground | None = None
 
     @property
     def status(self):
@@ -104,7 +135,7 @@ def gap_anchors(frames, target, offsets):
             sample_anchor_side(frames, after, 1, offsets))
 
 
-def read_targets(selection, labels=None, *, anchor_offsets=()):
+def read_targets(selection, labels=None, *, anchor_offsets=(), background_residual=False):
     fields, rows = read_selection(selection)
     targets = [None] * len(rows)
     sources = []
@@ -114,8 +145,11 @@ def read_targets(selection, labels=None, *, anchor_offsets=()):
     for companion, group in groupby(order, key=lambda item: item[1]["companion"]):
         comp = Comparison.load(companion)
         measured = measurement_frames(comp) if anchor_offsets else None
-        sources.append(dict(**comp.original.sources(),
-                            offline=identity(Path(companion), content_hash=True)))
+        source = dict(**comp.original.sources(), offline=identity(Path(companion), content_hash=True))
+        background = None
+        if background_residual:
+            background, source["background"] = audited_background(comp)
+        sources.append(source)
         for index, row in group:
             row["video"] = str(comp.original.video)
             key = target_key(row)
@@ -128,7 +162,8 @@ def read_targets(selection, labels=None, *, anchor_offsets=()):
                       if comp.reasons is not None else "")
             targets[index] = Target(row, roi,
                                     source_center(comp.original, fly, frame),
-                                    source_center(comp.variant, fly, frame), reason, comp.nframes)
+                                    source_center(comp.variant, fly, frame), reason, comp.nframes,
+                                    residual_background=background)
             if measured is not None:
                 targets[index].anchors = gap_anchors(measured[fly], frame, anchor_offsets)
     if labels is not None:
@@ -144,7 +179,7 @@ def read_targets(selection, labels=None, *, anchor_offsets=()):
     return targets, sources
 
 
-def pixel_crops(targets, context_step=0, anchor_offsets=()):
+def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=False):
     offsets = (-context_step, 0, context_step) if context_step else (0,)
     order = sorted(targets, key=lambda t: (t.row["video"], int(t.row["frame"])))
     for video, group in groupby(order, key=lambda t: t.row["video"]):
@@ -159,10 +194,17 @@ def pixel_crops(targets, context_step=0, anchor_offsets=()):
                     indices = [frame if index is None else index for index in indices]
                 left, top, right, bottom = target.roi
                 crops = {}
+                residual = None
                 for index in dict.fromkeys(indices):
                     image = reader.read(index)
                     crops[index] = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
-                yield target, np.stack([crops[index] for index in indices])
+                    if background_residual and index == frame:
+                        residual = target.residual_background.crop(image, target.roi)
+                channels = [crops[index] for index in indices]
+                if residual is not None:
+                    channels = [crop.astype(np.float32) / 255 for crop in channels]
+                    channels.append(residual)
+                yield target, np.stack(channels)
         finally:
             reader.close()
 
@@ -178,7 +220,7 @@ def init_torch(threads, seed):
     return torch
 
 
-def build_model(torch, context_step=0, anchor_offsets=()):
+def build_model(torch, context_step=0, anchor_offsets=(), background_residual=False):
     nn = torch.nn
 
     def block(in_channels, out_channels):
@@ -213,14 +255,15 @@ def build_model(torch, context_step=0, anchor_offsets=()):
             return self.center(decoded)[0, 0], self.localizable(pooled).squeeze()
 
     model = CenterUNet()
-    channels = 1 + 2 * bool(context_step) + 2 * len(anchor_offsets)
+    raw_channels = 1 + 2 * bool(context_step) + 2 * len(anchor_offsets)
+    channels = raw_channels + background_residual
     if channels > 1:
         # Start each experiment with the same target-frame predictor.
         target_conv = model.high[0]
         context_conv = nn.Conv2d(channels, 8, 3, padding=1)
         with torch.no_grad():
             context_conv.weight.zero_()
-            middle = channels // 2
+            middle = raw_channels // 2
             context_conv.weight[:, middle:middle + 1].copy_(target_conv.weight)
             context_conv.bias.copy_(target_conv.bias)
         model.high[0] = context_conv
@@ -228,7 +271,8 @@ def build_model(torch, context_step=0, anchor_offsets=()):
 
 
 def image_tensor(torch, pixels):
-    return torch.from_numpy(pixels)[None].float().div_(255)
+    image = torch.from_numpy(pixels)[None]
+    return image.float().div_(255) if pixels.dtype == np.uint8 else image
 
 
 def heatmap_target(torch, target):
@@ -408,9 +452,12 @@ def train(args, torch):
     inputs = {name: identity(path, content_hash=True) for name, path in
               (("selection", selection), ("labels", labels), ("script", Path(__file__)))}
     anchor_offsets = tuple(args.anchor_offsets or (0,)) if args.gap_context else ()
-    context = dict(context_step=args.context_step, anchor_offsets=anchor_offsets)
-    print("Loading selection and saved trajectories", flush=True)
-    targets, sources = read_targets(selection, labels, anchor_offsets=anchor_offsets)
+    context = dict(context_step=args.context_step, anchor_offsets=anchor_offsets,
+                   background_residual=args.background_residual)
+    print("Loading selection and saved trajectories" + (" and audits" if args.background_residual else ""),
+          flush=True)
+    targets, sources = read_targets(selection, labels, anchor_offsets=anchor_offsets,
+                                    background_residual=args.background_residual)
     groups = {split: [t for t in targets if t.split == split] for split in SPLITS}
     training = [t for t in groups["train"] if t.status]
     if {t.truth is not None for t in training} != {False, True}:
@@ -459,8 +506,11 @@ def predict(args, torch):
     if state["version"] != MODEL_VERSION:
         raise ValueError("Checkpoint version does not match this pilot")
     anchor_offsets = state.get("anchor_offsets", (0,) if state.get("gap_context") else ())
-    context = dict(context_step=state.get("context_step", 0), anchor_offsets=anchor_offsets)
-    targets, sources = read_targets(args.selection.resolve(), anchor_offsets=anchor_offsets)
+    background_residual = state.get("background_residual", False)
+    context = dict(context_step=state.get("context_step", 0), anchor_offsets=anchor_offsets,
+                   background_residual=background_residual)
+    targets, sources = read_targets(args.selection.resolve(), anchor_offsets=anchor_offsets,
+                                    background_residual=background_residual)
     model = build_model(torch, **context)
     model.load_state_dict(state["state"])
     infer(torch, model, targets, **context)
@@ -486,6 +536,8 @@ def main():
                               help="Add the nearest offline measurement frame before and after the target")
     train_parser.add_argument("--anchor-offsets", type=int, nargs="+", metavar="N",
                               help="Saved-frame offsets outward from each gap anchor, starting at 0")
+    train_parser.add_argument("--background-residual", action="store_true",
+                              help="Add the target residual from the companion's saved background audit")
     train_parser.add_argument("--report-every", type=int, default=0,
                               help="Report validation metrics every N epochs and on the final epoch (0 disables)")
     predict_parser = commands.add_parser("predict", help="Apply a saved model to a selection CSV")

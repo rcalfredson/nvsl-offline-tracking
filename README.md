@@ -270,6 +270,26 @@ the saved model and cutoff. Held-out targets are scored at the end for
 `review.csv`, which includes the anchor frame indices and the selected
 context indices from nearest to farthest on each side.
 
+### Adding a recording-wide background residual
+
+`--background-residual` adds a signed residual channel for the target
+frame. It uses the recording-wide background from the companion's audit,
+applies the existing global brightness correction, then divides the
+result by 32 gray levels and clips it to [-1, 1]. Positive values mean
+the current image is darker than the corrected background. The raw target
+and context images stay in the input. The run checks that each saved
+audit matches its companion and records the background hashes in
+`summary.json`. Prediction reads the option from the checkpoint and
+uses the audits for the selected companions.
+
+```bash
+PYTHONPATH=src python scripts/learned_center_pilot.py train \
+  runs/learned-center-pilot/benchmark/selection.csv \
+  --labels runs/learned-center-pilot/benchmark/labels.csv \
+  --gap-context --anchor-offsets 0 2 5 --background-residual --report-every 1 \
+  --output runs/learned-center-pilot/gap-three-anchors-residual
+```
+
 To regenerate the batch in a fresh directory, run the following command.
 It groups recordings by acquisition date and reserves the July 20 c31 and
 July 25 c51 cases for evaluation. It reuses existing manual labels with their
