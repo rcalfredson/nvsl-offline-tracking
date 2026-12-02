@@ -506,23 +506,57 @@ def train(args, torch):
     validation_crops = list(pixel_crops(validation, **context))
     model = build_model(torch, **model_options)
     validation_history = []
+    if args.save_every_epoch:
+        (out / "epochs").mkdir()
+
+    def save_checkpoint(path, epoch, threshold):
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        try:
+            torch.save(
+                dict(
+                    version=MODEL_VERSION,
+                    state=model.state_dict(),
+                    threshold=threshold,
+                    epoch=epoch,
+                    gap_context=args.gap_context,
+                    **context,
+                ),
+                temporary,
+            )
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def report(epoch):
-        if epoch % args.report_every == 0 or epoch == args.epochs:
-            score_crops(torch, model, validation_crops)
-            validation_history.append(validation_progress(validation, args.radius_px, epoch))
+        if not args.save_every_epoch and epoch != args.epochs:
+            if epoch % args.report_every != 0:
+                return
 
-    history = fit(torch, model, training, args.epochs, args.seed,
-                  report=report if args.report_every else None)
+        score_crops(torch, model, validation_crops)
+        metrics = validation_progress(
+            validation, args.radius_px, epoch
+        )
+        validation_history.append(metrics)
+
+        if args.save_every_epoch:
+            save_checkpoint(
+                out / "epochs" / f"epoch-{epoch:03d}.pt",
+                epoch,
+                metrics["threshold"],
+            )
+
+    history = fit(
+        torch, model, training, args.epochs, args.seed,
+        report=report if args.report_every or args.save_every_epoch else None
+    )
+
     if not validation_history:
         score_crops(torch, model, validation_crops)
     threshold, calibration = choose_threshold(validation, args.radius_px)
     print("Scoring remaining gaps with the final model", flush=True)
     infer(torch, model, targets, **context)
     assert_sources(inputs)
-    torch.save(dict(version=MODEL_VERSION, state=model.state_dict(), threshold=threshold,
-                    gap_context=args.gap_context, **context),
-               out / "checkpoint.pt")
+    save_checkpoint(out / "checkpoint.pt", args.epochs, threshold)
     write_review(out, targets, threshold)
     summary = dict(
         producer=producer(), torch_version=str(torch.__version__), model_version=MODEL_VERSION,
@@ -582,6 +616,8 @@ def main():
                               help="Keep residual values beyond ±32 gray levels; requires --background-residual")
     train_parser.add_argument("--report-every", type=int, default=0,
                               help="Report validation metrics every N epochs and on the final epoch (0 disables)")
+    train_parser.add_argument("--save-every-epoch", action="store_true",
+                              help="Report validation and save a prediction checkpoint after each epoch")
     predict_parser = commands.add_parser("predict", help="Apply a saved model to a selection CSV")
     predict_parser.add_argument("--checkpoint", required=True, type=Path)
     for command in (train_parser, predict_parser):
