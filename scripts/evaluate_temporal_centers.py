@@ -102,7 +102,9 @@ def evaluate(args, torch):
     if state["version"] != MODEL_VERSION:
         raise ValueError("Checkpoint version does not match this pilot")
     offsets = state.get("anchor_offsets",(0,) if state.get("gap_context") else ())
-    options = dict(context_step=state.get("context_step",0),anchor_offsets=offsets,
+    options = dict(context_step=state.get("context_step",0),
+                   context_seconds=tuple(state.get("context_seconds", ())),
+                   anchor_offsets=offsets,
                    background_residual=state.get("background_residual",False))
     model = build_model(torch,**options)
     model.load_state_dict(state["state"])

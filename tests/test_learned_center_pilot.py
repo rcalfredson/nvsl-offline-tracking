@@ -81,6 +81,45 @@ def test_context_is_ordered_and_clamped_at_recording_edges(pilot, pair, tmp_path
     finally:
         reader.close()
 
+@pytest.mark.parametrize(
+        ("frame", "expected_frames"),
+        [
+            (100, [20, 60, 80, 92, 96, 98, 100, 102, 104, 108, 120, 140, 180]),
+            (0, [0,0,0,0,0,0,0,2,4,8,20,40,80]),
+            (199, [119, 159, 179, 191, 195,197,199,199,199,199,199,199,199])
+        ]
+)
+def test_seconds_context_is_ordered_and_clamped_at_recording_edges(
+    pilot, frame, expected_frames
+):
+    class FakeReader:
+        def __init__(self, _path):
+            pass
+
+        def read(self, index):
+            return np.full((2,2,3), index, dtype=np.uint8)
+
+        def close(self):
+            pass
+
+    target = pilot.Target(
+        row={"video": "fake.avi", "frame": frame},
+        roi=(0, 0, 2,2),
+        original=None,
+        offline=None,
+        offline_reason="",
+        nframes=200,
+        fps=8,
+    )
+
+    _, stack = next(pilot.pixel_crops(
+        [target],
+        context_seconds=(0.25, 0.5, 1, 2.5, 5, 10),
+        reader_factory=FakeReader
+    ))
+
+    np.testing.assert_array_equal(stack[:, 0, 0], expected_frames)
+
 
 def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(pilot, pair, tmp_path):
     comparison, companion, _ = pair

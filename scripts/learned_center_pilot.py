@@ -95,6 +95,7 @@ class Target:
     score: float | None = None
     anchors: tuple[tuple[int | None, ...], tuple[int | None, ...]] = ((), ())
     residual_background: ResidualBackground | None = None
+    fps: float | None = None
 
     @property
     def status(self):
@@ -165,7 +166,8 @@ def read_targets(selection, labels=None, *, anchor_offsets=(), background_residu
             targets[index] = Target(row, roi,
                                     source_center(comp.original, fly, frame),
                                     source_center(comp.variant, fly, frame), reason, comp.nframes,
-                                    residual_background=background)
+                                    residual_background=background,
+                                    fps=comp.fps)
             if measured is not None:
                 targets[index].anchors = gap_anchors(measured[fly], frame, anchor_offsets)
     if labels is not None:
@@ -194,9 +196,11 @@ class CachedFrameReader(FrameReader):
         super().close()
 
 
-def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=False,
-                clip_residual=True, *, reader_factory=None, frame_ordered=False):
-    offsets = (-context_step, 0, context_step) if context_step else (0,)
+def pixel_crops(targets, context_step=0, anchor_offsets=(),
+                background_residual=False, clip_residual=True, *,
+                reader_factory=None, context_seconds=(),
+                frame_ordered=False):
+    fixed_offsets = (-context_step, 0, context_step) if context_step else (0,)
     order = targets if frame_ordered else sorted(
         targets, key=lambda t: (t.row["video"], int(t.row["frame"]))
     )
@@ -205,6 +209,12 @@ def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=
         try:
             for target in group:
                 frame = int(target.row["frame"])
+                offsets = fixed_offsets
+                if context_seconds:
+                    if target.fps is None:
+                        raise ValueError("Seconds-based context requires the saved video frame rate")
+                    steps = tuple(math.floor(seconds * target.fps + 0.5) for seconds in context_seconds)
+                    offsets = (*(-step for step in reversed(steps)), 0, *steps)
                 indices = [min(max(frame + offset, 0), target.nframes - 1) for offset in offsets]
                 if anchor_offsets:
                     before, after = target.anchors
@@ -238,7 +248,8 @@ def init_torch(threads, seed):
     return torch
 
 
-def build_model(torch, context_step=0, anchor_offsets=(), background_residual=False):
+def build_model(torch, context_step=0, anchor_offsets=(), background_residual=False,
+                *, context_seconds=()):
     nn = torch.nn
 
     def block(in_channels, out_channels):
@@ -273,7 +284,8 @@ def build_model(torch, context_step=0, anchor_offsets=(), background_residual=Fa
             return self.center(decoded)[0, 0], self.localizable(pooled).squeeze()
 
     model = CenterUNet()
-    raw_channels = 1 + 2 * bool(context_step) + 2 * len(anchor_offsets)
+    context_pairs = len(context_seconds) if context_seconds else int(bool(context_step))
+    raw_channels = 1 + 2 * context_pairs + 2 * len(anchor_offsets)
     channels = raw_channels + background_residual
     if channels > 1:
         # Start each experiment with the same target-frame predictor.
@@ -475,7 +487,8 @@ def train(args, torch):
               (("selection", selection), ("labels", labels), ("script", Path(__file__)))}
     anchor_offsets = tuple(args.anchor_offsets or (0,)) if args.gap_context else ()
     model_options = dict(context_step=args.context_step, anchor_offsets=anchor_offsets,
-                         background_residual=args.background_residual)
+                         background_residual=args.background_residual,
+                         context_seconds=tuple(args.context_seconds),)
     context = dict(**model_options, clip_residual=not args.unclipped_residual)
     print("Loading selection and saved trajectories" + (" and audits" if args.background_residual else ""),
           flush=True)
@@ -531,7 +544,8 @@ def predict(args, torch):
     anchor_offsets = state.get("anchor_offsets", (0,) if state.get("gap_context") else ())
     background_residual = state.get("background_residual", False)
     model_options = dict(context_step=state.get("context_step", 0), anchor_offsets=anchor_offsets,
-                         background_residual=background_residual)
+                         background_residual=background_residual,
+                         context_seconds=tuple(state.get("context_seconds", ())))
     context = dict(**model_options, clip_residual=state.get("clip_residual", True))
     targets, sources = read_targets(args.selection.resolve(), anchor_offsets=anchor_offsets,
                                     background_residual=background_residual)
@@ -556,6 +570,8 @@ def main():
     train_parser.add_argument("--radius-px", type=float, default=10.)
     train_parser.add_argument("--context-step", type=int, default=0,
                               help="Add neighbors this many saved indices from the target (0 omits them)")
+    train_parser.add_argument("--context-seconds", type=float, nargs="+", default=(), metavar="SECONDS",
+                              help="Add grayscale frames at these offsets before and after the target")
     train_parser.add_argument("--gap-context", action="store_true",
                               help="Add the nearest offline measurement frame before and after the target")
     train_parser.add_argument("--anchor-offsets", type=int, nargs="+", metavar="N",
@@ -579,6 +595,14 @@ def main():
         parser.error("Threads, epochs and localization radius must be positive and finite")
     if args.command == "train" and args.context_step < 0:
         parser.error("Context step must be nonnegative")
+    if args.command == "train" and args.context_seconds:
+        offsets = args.context_seconds
+        if any(not math.isfinite(offset) or offset <= 0 for offset in offsets):
+            parser.error("--context-seconds offsets must be positive and finite")
+        if any(left >= right for left, right in zip(offsets, offsets[1:])):
+            parser.error("--context-seconds offsets must be strictly increasing")
+        if args.context_step:
+            parser.error("--context-seconds and --context-step cannot be combined")
     if args.command == "train" and args.report_every < 0:
         parser.error("Report interval must be nonnegative")
     if args.command == "train" and args.unclipped_residual and not args.background_residual:

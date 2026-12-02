@@ -51,6 +51,7 @@ def gap_targets(comparison, companion, positions, start, offsets, background):
             roi=crops[slot], original=None, offline=None, offline_reason=reason,
             nframes=comparison.nframes, residual_background=background,
             anchors=gap_anchors(measurements[slot], frame, offsets) if offsets else ((), ()),
+            fps=comparison.fps,
         )
 
 
@@ -92,7 +93,9 @@ def run(args, torch):
         raise ValueError("Checkpoint version does not match this pilot")
     threshold = args.cutoff if args.cutoff is not None else state["threshold"]
     offsets = tuple(state.get("anchor_offsets", (0,) if state.get("gap_context") else ()))
-    options = dict(context_step=state.get("context_step", 0), anchor_offsets=offsets,
+    options = dict(context_step=state.get("context_step", 0),
+                   context_seconds=tuple(state.get("context_seconds", ())),
+                   anchor_offsets=offsets,
                    background_residual=state.get("background_residual", False))
     clip_residual = state.get("clip_residual", True)
     model = build_model(torch, **options)
