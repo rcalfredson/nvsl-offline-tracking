@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import groupby
 import math
 from pathlib import Path
@@ -180,10 +181,25 @@ def read_targets(selection, labels=None, *, anchor_offsets=(), background_residu
     return targets, sources
 
 
+class CachedFrameReader(FrameReader):
+    def __init__(self, path, maxsize=20):
+        super().__init__(path)
+        self.cached_read = lru_cache(maxsize=maxsize)(super().read)
+
+    def read(self, index):
+        return self.cached_read(index)
+
+    def close(self):
+        self.cached_read.cache_clear()
+        super().close()
+
+
 def pixel_crops(targets, context_step=0, anchor_offsets=(), background_residual=False,
-                clip_residual=True, *, reader_factory=None):
+                clip_residual=True, *, reader_factory=None, frame_ordered=False):
     offsets = (-context_step, 0, context_step) if context_step else (0,)
-    order = sorted(targets, key=lambda t: (t.row["video"], int(t.row["frame"])))
+    order = targets if frame_ordered else sorted(
+        targets, key=lambda t: (t.row["video"], int(t.row["frame"]))
+    )
     for video, group in groupby(order, key=lambda t: t.row["video"]):
         reader = (reader_factory or FrameReader)(video)
         try:
@@ -317,17 +333,21 @@ def fit(torch, model, targets, epochs, seed, *, report=None):
     return history
 
 
+def score_crop(torch, model, target, pixels):
+    heat, score = model(image_tensor(torch, pixels))
+    if not bool(score.isfinite() and heat.isfinite().all()):
+        raise ValueError(f"Nonfinite prediction at {target_key(target.row)}")
+    y, x = divmod(int(heat.argmax()), heat.shape[1])
+    left, top, _, _ = target.roi
+    target.candidate = (left + x, top + y)
+    target.score = float(score.sigmoid())
+
+
 def score_crops(torch, model, crops):
     model.eval()
     with torch.inference_mode():
         for target, pixels in crops:
-            heat, score = model(image_tensor(torch, pixels))
-            y, x = divmod(int(heat.argmax()), heat.shape[1])
-            left, top, _, _ = target.roi
-            target.candidate = (left + x, top + y)
-            target.score = float(score.sigmoid())
-            if not math.isfinite(target.score) or not bool(heat.isfinite().all()):
-                raise ValueError(f"Nonfinite prediction at {target_key(target.row)}")
+            score_crop(torch, model, target, pixels)
 
 
 def infer(torch, model, targets, **context):

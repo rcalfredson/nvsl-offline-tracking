@@ -303,6 +303,32 @@ PYTHONPATH=src python scripts/learned_center_pilot.py train \
   --report-every 1 --output runs/learned-center-pilot/gap-three-anchors-residual-unclipped
 ```
 
+### Running the learned backup on a complete recording
+
+`scripts/run_learned_gap_backup.py` scores missing positions in a saved
+classical companion. The default range covers the whole recording and all
+physical slots. `--fly`, `--start`, and `--stop` can narrow a pilot run.
+Progress reports count missing positions scored and proposals accepted.
+
+```bash
+PYTHONPATH=src python scripts/run_learned_gap_backup.py \
+  runs/flat-ar-control-two-rule/10-c31__2025-07-20__21-08-45/attempt-001/c31__2025-07-20__21-08-45.body-core.offline.trx \
+  --checkpoint runs/learned-center-pilot/gap-three-anchors-residual-unclipped/checkpoint.pt \
+  --cutoff 0.9365968108177185 \
+  --output runs/learned-center-pilot/full-recordings/c31-july20
+```
+
+The output directory must be new. A completed run has `review.csv` with
+one row per missing position and `summary.json` with per-slot coverage
+counts. Accepted proposals have `backup_x` and `backup_y` coordinates.
+Other rows record abstention or an audited reason for skipping the frame.
+An interrupted run leaves `review.csv.partial`. To continue, use a new
+output directory and set `--start` to the first saved frame to rerun.
+When combining the two CSVs, keep only rows before that frame from the
+partial file. Audited skips are written before scoring and may include
+later frames. The summaries measure coverage, and manual review measures
+the accuracy of accepted centers.
+
 ### Evaluating a second pass across gap frames
 
 `scripts/evaluate_temporal_centers.py` compares the normal cutoff with a

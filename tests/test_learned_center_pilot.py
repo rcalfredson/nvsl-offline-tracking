@@ -165,3 +165,20 @@ def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(pilot, p
     fixed = pilot.ResidualBackground(np.full((32, 32), 100, np.float32), (roi,))
     np.testing.assert_array_equal(fixed.crop(frame, roi)[0, :3], [1, 0.5, -1])
     np.testing.assert_array_equal(fixed.crop(frame, roi, clip=False)[0, :3], [2.5, 0.5, -2.5])
+
+
+def test_full_backup_only_targets_missing_selected_slots_in_frame_order(pilot, pair):
+    from run_learned_gap_backup import gap_positions, gap_targets
+
+    comparison, companion, _ = pair
+    comparison.reason_names.update({8: "excluded", 9: "undecodable_frame"})
+    comparison.reasons[2, 1] = 8
+    comparison.reasons[2, 2] = 9
+    comparison.variant.arrays["y"][0, 2] = np.nan
+    eligible, unavailable = gap_positions(comparison, [0, 2], 1, 4)
+    targets = list(gap_targets(comparison, companion, eligible, 1, (), None))
+    skipped = list(gap_targets(comparison, companion, unavailable, 1, (), None))
+    assert [(t.row["frame"], t.row["fly"]) for t in targets] == [(1, 0), (2, 0), (3, 2)]
+    assert [(t.row["frame"], t.offline_reason) for t in skipped] == [
+        (1, "excluded"), (2, "undecodable_frame"),
+    ]

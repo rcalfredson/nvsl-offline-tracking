@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter, defaultdict
-from functools import lru_cache
 from itertools import groupby
 import math
 from pathlib import Path
@@ -10,30 +9,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from learned_center_pilot import (MODEL_VERSION, build_model, image_tensor, init_torch,
+from learned_center_pilot import (CachedFrameReader, MODEL_VERSION, build_model, image_tensor, init_torch,
                                   measurement_frames, pixel_crops, read_targets, target_key)
 from nvsl_offline.pipeline import create_run, csv_write
 from nvsl_offline.recording import identity, json_write
-from nvsl_offline.replay import Comparison, FrameReader
+from nvsl_offline.replay import Comparison
 from nvsl_offline.temporal_centers import Proposal, link_proposals, supported_anchor
 
 
 INPUT_FIELDS = ("companion", "fly", "frame")
 HEAT_COST = .35
 ACCURACY_RADIUS_PX = 10.
-
-
-class CachedFrameReader(FrameReader):
-    def __init__(self, path):
-        super().__init__(path)
-        self.cached_read = lru_cache(maxsize=20)(super().read)
-
-    def read(self, index):
-        return self.cached_read(index)
-
-    def close(self):
-        self.cached_read.cache_clear()
-        super().close()
 
 
 def gap_windows(comparison, slot, frames, window_radius, max_full_gap):
