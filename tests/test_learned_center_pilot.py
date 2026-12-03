@@ -24,8 +24,17 @@ def pilot(monkeypatch):
 def test_validation_threshold_recovers_only_eligible_centers(pilot):
     def target(status, score, candidate, offline=None):
         truth = (20, 30) if status == "visible" else None
-        return pilot.Target({"status": status}, (0, 0, 50, 50), None, offline, "", 1,
-                            truth=truth, candidate=candidate, score=score)
+        return pilot.Target(
+            {"status": status},
+            (0, 0, 50, 50),
+            None,
+            offline,
+            "",
+            1,
+            truth=truth,
+            candidate=candidate,
+            score=score,
+        )
 
     good = target("visible", 0.80, (21, 31))
     wrong = target("visible", 0.90, (40, 45))
@@ -53,12 +62,27 @@ def test_validation_threshold_recovers_only_eligible_centers(pilot):
 def test_recording_cannot_appear_in_multiple_splits(pilot, pair, tmp_path):
     comparison, companion, _ = pair
     selection, labels = tmp_path / "selection.csv", tmp_path / "labels.csv"
-    selection.write_text(f"companion,fly,frame,split\n{companion},0,1,train\n{companion},0,2,evaluation\n")
+    selection.write_text(
+        f"companion,fly,frame,split\n{companion},0,1,train\n{companion},0,2,evaluation\n"
+    )
     with labels.open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["companion", "fly", "frame", "split", "video", "status", "x", "y"])
+        writer.writerow(
+            ["companion", "fly", "frame", "split", "video", "status", "x", "y"]
+        )
         for frame, split in ((1, "train"), (2, "evaluation")):
-            writer.writerow([companion, 0, frame, split, comparison.original.video, "no_fly", "", ""])
+            writer.writerow(
+                [
+                    companion,
+                    0,
+                    frame,
+                    split,
+                    comparison.original.video,
+                    "no_fly",
+                    "",
+                    "",
+                ]
+            )
     with pytest.raises(ValueError, match="assign every target to one"):
         pilot.read_targets(selection, labels)
 
@@ -73,21 +97,26 @@ def test_context_is_ordered_and_clamped_at_recording_edges(pilot, pair, tmp_path
     expected_frames = [(0, 0, 3), (1, 4, 7), (5, 8, 8)]
     reader = FrameReader(comparison.original.video)
     try:
-        for (target, stack), frames in zip(pilot.pixel_crops(targets, 3), expected_frames, strict=True):
+        for (target, stack), frames in zip(
+            pilot.pixel_crops(targets, 3), expected_frames, strict=True
+        ):
             left, top, right, bottom = target.roi
             for crop, index in zip(stack, frames, strict=True):
-                expected = cv2.cvtColor(reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+                expected = cv2.cvtColor(
+                    reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY
+                )
                 np.testing.assert_array_equal(crop, expected)
     finally:
         reader.close()
 
+
 @pytest.mark.parametrize(
-        ("frame", "expected_frames"),
-        [
-            (100, [20, 60, 80, 92, 96, 98, 100, 102, 104, 108, 120, 140, 180]),
-            (0, [0,0,0,0,0,0,0,2,4,8,20,40,80]),
-            (199, [119, 159, 179, 191, 195,197,199,199,199,199,199,199,199])
-        ]
+    ("frame", "expected_frames"),
+    [
+        (100, [20, 60, 80, 92, 96, 98, 100, 102, 104, 108, 120, 140, 180]),
+        (0, [0, 0, 0, 0, 0, 0, 0, 2, 4, 8, 20, 40, 80]),
+        (199, [119, 159, 179, 191, 195, 197, 199, 199, 199, 199, 199, 199, 199]),
+    ],
 )
 def test_seconds_context_is_ordered_and_clamped_at_recording_edges(
     pilot, frame, expected_frames
@@ -97,14 +126,14 @@ def test_seconds_context_is_ordered_and_clamped_at_recording_edges(
             pass
 
         def read(self, index):
-            return np.full((2,2,3), index, dtype=np.uint8)
+            return np.full((2, 2, 3), index, dtype=np.uint8)
 
         def close(self):
             pass
 
     target = pilot.Target(
         row={"video": "fake.avi", "frame": frame},
-        roi=(0, 0, 2,2),
+        roi=(0, 0, 2, 2),
         original=None,
         offline=None,
         offline_reason="",
@@ -112,16 +141,56 @@ def test_seconds_context_is_ordered_and_clamped_at_recording_edges(
         fps=8,
     )
 
-    _, stack = next(pilot.pixel_crops(
-        [target],
-        context_seconds=(0.25, 0.5, 1, 2.5, 5, 10),
-        reader_factory=FakeReader
-    ))
+    _, stack = next(
+        pilot.pixel_crops(
+            [target],
+            context_seconds=(0.25, 0.5, 1, 2.5, 5, 10),
+            reader_factory=FakeReader,
+        )
+    )
 
     np.testing.assert_array_equal(stack[:, 0, 0], expected_frames)
 
 
-def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(pilot, pair, tmp_path):
+def test_candidate_examples_use_saved_frame_coordinates(pilot, monkeypatch):
+    torch = pytest.importorskip("torch")
+    import learned_mask_pilot as mask_pilot
+
+    roi = (100, 200, 160, 260)
+    visible = pilot.Target(
+        {"status": "visible"}, roi, None, None, "", 1, truth=(110, 205)
+    )
+    empty = pilot.Target({"status": "no_fly"}, roi, None, None, "", 1)
+    patches = torch.zeros((2, 8, 33, 33))
+
+    def fake_crops(targets, **context):
+        for target in targets:
+            yield target, None
+
+    def fake_candidate_inputs(torch, detector, pixels):
+        return [(20, 5), (45, 5)], patches
+
+    monkeypatch.setattr(mask_pilot, "pixel_crops", fake_crops)
+    monkeypatch.setattr(mask_pilot, "candidate_inputs", fake_candidate_inputs)
+
+    examples = list(
+        mask_pilot.iter_center_examples(torch, torch.nn.Identity(), [visible, empty])
+    )
+
+    assert len(examples) == 2
+    for example, target, expected in zip(
+        examples, [visible, empty], [[1.0, 0.0], [0.0, 0.0]], strict=True
+    ):
+        actual_target, centers, actual_patches, labels = example
+        assert actual_target is target
+        assert centers == [(120, 205), (145, 205)]
+        assert labels.shape == (actual_patches.shape[0],)
+        torch.testing.assert_close(labels, patches.new_tensor(expected))
+
+
+def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(
+    pilot, pair, tmp_path
+):
     comparison, companion, _ = pair
     selection = tmp_path / "selection.csv"
     selection.write_text(
@@ -131,7 +200,10 @@ def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(p
     targets, _ = pilot.read_targets(selection, anchor_offsets=(0,))
     # Frame 4 has a saved interpolated center and is skipped as an anchor.
     assert [target.anchors for target in targets] == [
-        ((None,), (2,)), ((3,), (6,)), ((7,), (None,)), ((None,), (None,)),
+        ((None,), (2,)),
+        ((3,), (6,)),
+        ((7,), (None,)),
+        ((None,), (None,)),
     ]
     target = targets[1]
     left, top, right, bottom = target.roi
@@ -139,7 +211,9 @@ def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(p
     reader = FrameReader(comparison.original.video)
     try:
         for crop, index in zip(stack, (3, 3, 5, 7, 6), strict=True):
-            expected = cv2.cvtColor(reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+            expected = cv2.cvtColor(
+                reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY
+            )
             np.testing.assert_array_equal(crop, expected)
     finally:
         reader.close()
@@ -157,13 +231,17 @@ def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(p
     reader = FrameReader(comparison.original.video)
     try:
         for crop, index in zip(stack, (0, 2, 3, 5, 6, 7, 7), strict=True):
-            expected = cv2.cvtColor(reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+            expected = cv2.cvtColor(
+                reader.read(index)[top:bottom, left:right], cv2.COLOR_BGR2GRAY
+            )
             np.testing.assert_array_equal(crop, expected)
     finally:
         reader.close()
 
 
-def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(pilot, pair, tmp_path):
+def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(
+    pilot, pair, tmp_path
+):
     comparison, companion, payload = pair
     selection = tmp_path / "selection.csv"
     selection.write_text(f"companion,fly,frame\n{companion},0,5\n")
@@ -177,23 +255,31 @@ def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(pilot, p
     metadata.update(audit=str(path), background_sha256=manifest["background_sha256"])
     with companion.open("wb") as stream:
         pickle.dump(payload, stream)
-    targets, sources = pilot.read_targets(selection, anchor_offsets=(0,), background_residual=True)
+    targets, sources = pilot.read_targets(
+        selection, anchor_offsets=(0,), background_residual=True
+    )
     assert sources[0]["background"]["sha256"] == manifest["background_sha256"]
     _, raw = next(pilot.pixel_crops(targets, anchor_offsets=(0,)))
-    target, stack = next(pilot.pixel_crops(targets, anchor_offsets=(0,), background_residual=True))
-    np.testing.assert_allclose(stack[:-1], raw.astype(np.float32)/255)
+    target, stack = next(
+        pilot.pixel_crops(targets, anchor_offsets=(0,), background_residual=True)
+    )
+    np.testing.assert_allclose(stack[:-1], raw.astype(np.float32) / 255)
     reader = FrameReader(recording.video)
     try:
         residual = background.residual(reader.read(5))
     finally:
         reader.close()
-    offset = pilot.global_offset(residual, [calibration.roi(slot) for slot in range(4)]).offset
+    offset = pilot.global_offset(
+        residual, [calibration.roi(slot) for slot in range(4)]
+    ).offset
     left, top, right, bottom = target.roi
-    expected = (residual[top:bottom, left:right]+offset)/pilot.RESIDUAL_SCALE
+    expected = (residual[top:bottom, left:right] + offset) / pilot.RESIDUAL_SCALE
     np.testing.assert_array_equal(stack[-1], np.clip(expected, -1, 1))
-    _, unclipped = next(pilot.pixel_crops(
-        targets, anchor_offsets=(0,), background_residual=True, clip_residual=False
-    ))
+    _, unclipped = next(
+        pilot.pixel_crops(
+            targets, anchor_offsets=(0,), background_residual=True, clip_residual=False
+        )
+    )
     np.testing.assert_array_equal(unclipped[:-1], stack[:-1])
     np.testing.assert_array_equal(unclipped[-1], expected)
 
@@ -203,7 +289,9 @@ def test_residual_channel_uses_the_companion_audit_and_keeps_raw_pixels(pilot, p
     roi = (0, 0, 32, 32)
     fixed = pilot.ResidualBackground(np.full((32, 32), 100, np.float32), (roi,))
     np.testing.assert_array_equal(fixed.crop(frame, roi)[0, :3], [1, 0.5, -1])
-    np.testing.assert_array_equal(fixed.crop(frame, roi, clip=False)[0, :3], [2.5, 0.5, -2.5])
+    np.testing.assert_array_equal(
+        fixed.crop(frame, roi, clip=False)[0, :3], [2.5, 0.5, -2.5]
+    )
 
 
 def test_full_backup_only_targets_missing_selected_slots_in_frame_order(pilot, pair):
@@ -219,5 +307,6 @@ def test_full_backup_only_targets_missing_selected_slots_in_frame_order(pilot, p
     skipped = list(gap_targets(comparison, companion, unavailable, 1, (), None))
     assert [(t.row["frame"], t.row["fly"]) for t in targets] == [(1, 0), (2, 0), (3, 2)]
     assert [(t.row["frame"], t.offline_reason) for t in skipped] == [
-        (1, "excluded"), (2, "undecodable_frame"),
+        (1, "excluded"),
+        (2, "undecodable_frame"),
     ]

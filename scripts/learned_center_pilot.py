@@ -269,7 +269,7 @@ def build_model(torch, context_step=0, anchor_offsets=(), background_residual=Fa
             self.center = nn.Conv2d(8, 1, 1)
             self.localizable = nn.Linear(2 * (24 + 8), 1)
 
-        def forward(self, image):
+        def forward_features(self, image):
             f = nn.functional
             high = self.high(image)
             low = self.low(f.max_pool2d(high, 2, ceil_mode=True))
@@ -278,9 +278,16 @@ def build_model(torch, context_step=0, anchor_offsets=(), background_residual=Fa
             up = self.decode_low(torch.cat((up, low), dim=1))
             up = f.interpolate(up, size=high.shape[-2:], mode="nearest")
             decoded = self.decode_high(torch.cat((up, high), dim=1))
-            # The score combines whole-chamber context with local features.
-            pooled = torch.cat([feature for layer in (bridge, decoded)
-                                for feature in (layer.mean((-2, -1)), layer.amax((-2, -1)))], dim=1)
+            return bridge, decoded
+
+
+        def forward(self, image):
+            bridge, decoded = self.forward_features(image)
+            pooled = torch.cat([
+                feature
+                for layer in (bridge, decoded)
+                for feature in (layer.mean((-2, -1)), layer.amax((-2, -1)))
+            ], dim=1)
             return self.center(decoded)[0, 0], self.localizable(pooled).squeeze()
 
     model = CenterUNet()
