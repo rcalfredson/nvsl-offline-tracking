@@ -111,6 +111,19 @@ def candidate_inputs(torch, detector, pixels):
     return centers, patches
 
 
+def candidate_center_labels(target, centers, patches, radius_px=10.0):
+    if target.status == "visible":
+        values = [
+            float(math.dist(center, target.truth) <= radius_px)
+            for center in centers
+        ]
+    elif target.status == "no_fly":
+        values = [0.0] * len(centers)
+    else:
+        return None
+
+    return patches.new_tensor(values)
+
 def iter_center_examples(
     torch, detector, targets, *, radius_px=10.0, include_unclear=False, **context
 ):
@@ -130,17 +143,7 @@ def iter_center_examples(
         left, top, _, _ = target.roi
         centers = [(x + left, y + top) for x, y in local_centers]
 
-        if target.status == "visible":
-            center_targets = [
-                float(math.dist(center, target.truth) <= radius_px)
-                for center in centers
-            ]
-        elif target.status == "no_fly":
-            center_targets = [0.0] * len(centers)
-        else:
-            center_targets = None
-
-        labels = None if center_targets is None else patches.new_tensor(center_targets)
+        labels = candidate_center_labels(target, centers, patches, radius_px)
 
         yield target, centers, patches, labels
 
