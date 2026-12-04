@@ -2,8 +2,10 @@ import argparse
 import math
 from pathlib import Path
 
+import cv2
 import numpy as np
 
+from annotate_benchmark import load_outlines, outline_key
 from learned_center_pilot import (
     MODEL_VERSION,
     build_model,
@@ -56,6 +58,26 @@ def candidate_patches(torch, decoded, centers, radius=16):
     width = 2 * radius + 1
     padded = torch.nn.functional.pad(decoded, (radius,) * 4)
     return torch.stack([padded[0, :, y : y + width, x : x + width] for x, y in centers])
+
+
+def outline_patch(vertices, center, roi, radius=16):
+    """Rasterize a saved-frame polygon in a candidate's feature patch."""
+    x, y = center
+    left, top = x - radius, y - radius
+    width = 2 * radius + 1
+
+    origin = np.array([left, top], dtype=np.int32)
+    local_vertices = np.asarray(vertices, dtype=np.int32) - origin
+    mask = np.zeros((width, width), dtype=np.uint8)
+    cv2.fillPoly(mask, [local_vertices], 1)
+
+    roi_left, roi_top, roi_right, roi_bottom = roi
+    xs = left + np.arange(width)
+    ys = top + np.arange(width)
+    valid_x = (roi_left <= xs) & (xs < roi_right)
+    valid_y = (roi_top <= ys) & (ys < roi_bottom)
+    valid = valid_y[:, None] & valid_x[None, :]
+    return mask.astype(np.float32), valid
 
 
 def separated_peaks(heat, limit=4, min_separation=20):
@@ -123,7 +145,38 @@ def iter_center_examples(
         yield target, centers, patches, labels
 
 
-def fit_center_control(torch, head, examples, *, epochs, seed):
+def candidate_mask_targets(torch, example, outlines):
+    target, centers, patches, _ = example
+    vertices = outlines.get(outline_key(target.row))
+    if vertices is None:
+        return None
+
+    masks, valid_pixels = zip(
+        *(outline_patch(vertices, center, target.roi) for center in centers)
+    )
+    masks = patches.new_tensor(np.stack(masks)[:, None])
+    valid = torch.as_tensor(
+        np.stack(valid_pixels)[:, None], dtype=torch.bool, device=patches.device
+    )
+    return masks, valid
+
+
+def outline_loss(torch, logits, masks, valid):
+    truth = masks[valid]
+    losses = torch.nn.functional.binary_cross_entropy_with_logits(
+        logits[valid],
+        truth,
+        reduction="none",
+    )
+    foreground = truth > 0.5
+    background = ~foreground
+
+    if foreground.any() and background.any():
+        return 0.5 * (losses[foreground].mean() + losses[background].mean())
+    return losses.mean()
+
+
+def fit_candidate_head(torch, head, examples, *, epochs, seed, mask_targets=None):
     positives = sum(int(labels.sum().item()) for _, _, _, labels in examples)
     total = sum(labels.numel() for _, _, _, labels in examples)
     negatives = total - positives
@@ -149,8 +202,11 @@ def fit_center_control(torch, head, examples, *, epochs, seed):
         for index in rng.permutation(len(examples)):
             _, _, patches, labels = examples[index]
             optimizer.zero_grad()
-            _, center_logits = head(patches)
+            mask_logits, center_logits = head(patches)
             loss = loss_fn(center_logits, labels)
+            if mask_targets is not None and mask_targets[index] is not None:
+                masks, valid = mask_targets[index]
+                loss = loss + outline_loss(torch, mask_logits, masks, valid)
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
@@ -158,7 +214,7 @@ def fit_center_control(torch, head, examples, *, epochs, seed):
         average_loss = total_loss / len(examples)
         history.append(average_loss)
         print(
-            f"epoch {epoch + 1}/{epochs} | center loss {average_loss:.4f}", flush=True
+            f"epoch {epoch + 1}/{epochs} | training loss {average_loss:.4f}", flush=True
         )
     return history
 
@@ -191,6 +247,7 @@ def main():
         required=True,
         help="Frozen center detector checkpoint",
     )
+    parser.add_argument("--outlines", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--seed", type=int, default=7)
@@ -230,9 +287,32 @@ def main():
 
     print("Building training candidate patches", flush=True)
     training = list(iter_center_examples(torch, detector, groups["train"], **context))
-    head = build_candidate_head(torch, use_mask=False)
-    history = fit_center_control(
-        torch, head, training, epochs=args.epochs, seed=args.seed
+    use_mask = args.outlines is not None
+    mask_targets = None
+    outlined_frames = 0
+    if use_mask:
+        if not args.outlines.is_file():
+            parser.error(f"Outline CSV does not exist: {args.outlines}")
+        outlines = load_outlines(args.outlines)
+        mask_targets = [
+            candidate_mask_targets(torch, example, outlines) for example in training
+        ]
+        outlined_frames = sum(target is not None for target in mask_targets)
+        if not outlined_frames:
+            parser.error("No traced outlines match the training examples")
+        print(
+            f"{outlined_frames}/{len(training)} training frames have outlines",
+            flush=True,
+        )
+
+    head = build_candidate_head(torch, use_mask=use_mask)
+    history = fit_candidate_head(
+        torch,
+        head,
+        training,
+        epochs=args.epochs,
+        seed=args.seed,
+        mask_targets=mask_targets,
     )
 
     print("Scoring validation and held-out candidates", flush=True)
@@ -256,7 +336,7 @@ def main():
     torch.save(
         dict(
             state=head.state_dict(),
-            use_mask=False,
+            use_mask=use_mask,
             threshold=threshold,
             frozen_detector=frozen_detector,
         ),
@@ -281,6 +361,8 @@ def main():
             evaluation=summarize(evaluation, threshold, 10.0)["offline_missing"][
                 "backup"
             ],
+            outlined_frames=outlined_frames,
+            outlines=identity(args.outlines, content_hash=True) if use_mask else None,
         ),
     )
     print(f"Validation cutoff {threshold} | results in {out}", flush=True)

@@ -3,6 +3,7 @@
 import argparse
 import csv
 from functools import lru_cache
+import json
 import math
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from nvsl_offline.replay import (
 WINDOW = "Fly benchmark annotation"
 INPUT_FIELDS = ("companion", "fly", "frame")
 LABEL_FIELDS = ("video", "status", "x", "y")
+OUTLINE_FIELDS = ("video", "fly", "frame", "vertices")
 STATUSES = ("visible", "no_fly", "unclear")
 
 
@@ -84,6 +86,34 @@ def save_labels(output, fields, rows):
             temporary.unlink(missing_ok=True)
 
 
+def outline_key(row):
+    return str(Path(row['video']).resolve()), int(row['fly']), int(row['frame'])
+
+
+def load_outlines(path):
+    if not path.exists():
+        return {}
+
+    fields, rows = read_rows(path)
+    if fields != list(OUTLINE_FIELDS):
+        raise ValueError(f"{path}: expected outline columns {OUTLINE_FIELDS}")
+
+    outlines = {}
+    for row in rows:
+        key = outline_key(row)
+        if key in outlines:
+            raise ValueError(f"{path}: duplicate outline for {key}")
+        outlines[key] = json.loads(row['vertices'])
+    return outlines
+
+def save_outlines(path, outlines):
+    rows = [
+        dict(video=video, fly=fly, frame=frame, vertices=json.dumps(vertices))
+        for (video, fly, frame), vertices in sorted(outlines.items())
+    ]
+    save_labels(path, OUTLINE_FIELDS, rows)
+
+
 def click_position(x, y, roi, scale):
     left, top, right, bottom = roi
     if not (0 <= x < (right-left)*scale and 0 <= y < (bottom-top)*scale):
@@ -91,7 +121,7 @@ def click_position(x, y, roi, scale):
     return left + x//scale, top + y//scale
 
 
-def annotate(selection, output, *, scale):
+def annotate(selection, output, *, scale, outline_output=None):
     selection, output = Path(selection).resolve(), Path(output).resolve()
     if output == selection or output.suffix.lower() != ".csv":
         raise ValueError("Choose a separate .csv file for annotations")
@@ -111,12 +141,34 @@ def annotate(selection, output, *, scale):
             raise ValueError(f"Duplicate recording, fly, and frame: {key}")
         keys.add(key)
     load_labels(output, fields, rows)
+
+    outlines = {}
+    drafts = {}
+    if outline_output is not None:
+        outline_output = Path(outline_output).resolve()
+        if outline_output in (selection, output) or outline_output.suffix.lower() != ".csv":
+            raise ValueError("Choose a separate .csv file for outlines")
+        if not output.is_file():
+            raise ValueError("Outline annotation requires an existing center label CSV")
+
+        outlines = load_outlines(outline_output)
+        rows = [row for row in rows if row.get("status") == "visible"]
+        if not rows:
+            raise ValueError("The center label CSV has no visible targets")
+
     if "NONE" in cv2.getBuildInformation().split("GUI:")[-1].splitlines()[0]:
         raise ValueError("Annotation requires GUI-enabled OpenCV")
     if os.name == "posix" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise ValueError("Annotation requires a desktop display")
 
-    index = next((i for i, row in enumerate(rows) if not row.get("status")), 0)
+    if outline_output is None:
+        index = next((i for i, row in enumerate(rows) if not row.get("status")), 0)
+    else:
+        index = next(
+            (i for i, row in enumerate(rows) if outline_key(row) not in outlines),
+            0
+        )
+
     offset = 0
     overlay = False
     reader = None
@@ -139,6 +191,9 @@ def annotate(selection, output, *, scale):
         cv2.setMouseCallback(WINDOW, on_mouse)
         while True:
             row = rows[index]
+            if outline_output is not None:
+                row_key = outline_key(row)
+                draft = drafts.setdefault(row_key, list(outlines.get(row_key) or []))
             comp = comparisons(row["companion"])
             fly, target = int(row["fly"]), int(row["frame"])
             frame = target + offset
@@ -160,6 +215,15 @@ def annotate(selection, output, *, scale):
             if not offset and row.get("status") == "visible":
                 center = (round((float(row["x"])-left)*scale), round((float(row["y"])-top)*scale))
                 cv2.drawMarker(image, center, (255, 200, 60), cv2.MARKER_CROSS, 15, 1)
+            if outline_output is not None and not offset and draft:
+                points = np.array([
+                    ((x - left) * scale, (y - top) * scale)
+                    for x, y in draft
+                ], dtype=np.int32)
+                if len(points) >= 2:
+                    cv2.polylines(image, [points], len(points) >= 3, (0, 255, 255), 1)
+                for point in points:
+                    cv2.circle(image, tuple(map(int, point)), 2, (0, 255, 255), -1)
             height = image.shape[0]
             image = cv2.copyMakeBorder(image, 0, 83, 0, max(0, 530-image.shape[1]),
                                        cv2.BORDER_CONSTANT, value=(0, 0, 0))
@@ -171,6 +235,15 @@ def annotate(selection, output, *, scale):
                 "Click: visible   a: no fly   u: unclear   x: clear   q: quit",
                 "n/p: next/prev target   ,/.: context   t: target   o: overlays",
             ]
+            if outline_output is not None:
+                if row_key not in outlines:
+                    outline_status = "pending"
+                elif outlines[row_key] is None:
+                    outline_status = "skipped"
+                else:
+                    outline_status = "saved"
+                lines[1] += f" | outline {outline_status} | {len(draft)} vertices"
+                lines[2] = "Click: vertex  z: undo  x: clear draft  w: save  u: skip  q: quit"
             for i, line in enumerate(lines):
                 fit_text(image, line, (8, height+17+20*i), (255, 255, 255), .45)
             cv2.imshow(WINDOW, image)
@@ -181,7 +254,10 @@ def annotate(selection, output, *, scale):
             if click is not None and not offset:
                 pos = click_position(*click, roi, scale)
                 if pos is not None:
-                    label(row, "visible", pos)
+                    if outline_output is None:
+                        label(row, "visible", pos)
+                    else:
+                        draft.append(pos)
             key = chr(code & 255) if code >= 0 else ""
             if key == "q":
                 break
@@ -194,23 +270,52 @@ def annotate(selection, output, *, scale):
                 offset = 0
             elif key == "o":
                 overlay = not overlay
+            elif not offset and outline_output is not None:
+                if key == "z" and draft:
+                    draft.pop()
+                elif key == "x":
+                    draft.clear()
+                elif key == "w":
+                    if len(draft) >= 3 and cv2.contourArea(
+                        np.asarray(draft, dtype=np.int32)
+                    ) > 0:
+                        outlines[row_key] = [list(point) for point in draft]
+                        save_outlines(outline_output, outlines)
+                    else:
+                        print('Add at least three vertices enclosing an area.', flush=True)
+                elif key == "u":
+                    outlines[row_key] = None
+                    save_outlines(outline_output, outlines)
+                    draft.clear()
             elif not offset and key in ("a", "u", "x"):
                 label(row, {"a": "no_fly", "u": "unclear", "x": ""}[key])
     finally:
         if reader is not None:
             reader.close()
         cv2.destroyAllWindows()
-    print(f"{sum(bool(row.get('status')) for row in rows)}/{len(rows)} labeled. Output: {output}")
+    if outline_output is None:
+        labeled = sum(bool(row.get("status")) for row in rows)
+        print(f"{labeled}/{len(rows)} labeled. Output: {output}")
+    else:
+        keys = [outline_key(row) for row in rows]
+        drawn = sum(outlines.get(key) is not None for key in keys)
+        skipped = sum(key in outlines and outlines[key] is None for key in keys)
+        pending = len(keys) - drawn - skipped
+        print(
+            f"{drawn}/{len(keys)} outlines drawn | {skipped} skipped | "
+            f"{pending} pending. Output: {outline_output}"
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("selection", help="CSV with companion, fly, and frame columns")
     parser.add_argument("--output", required=True, help="Annotation CSV, reused to resume")
+    parser.add_argument("--outlines", type=Path, help="Separate outline CSV, reused to resume")
     parser.add_argument("--scale", type=int, choices=(1, 2, 3), default=2)
     args = parser.parse_args()
     try:
-        annotate(args.selection, args.output, scale=args.scale)
+        annotate(args.selection, args.output, outline_output=args.outlines, scale=args.scale)
     except (OSError, ValueError, cv2.error) as exc:
         parser.exit(2, f"error: {exc}\n")
 
