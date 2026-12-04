@@ -3,6 +3,7 @@
 import csv
 from pathlib import Path
 import pickle
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -186,6 +187,43 @@ def test_candidate_examples_use_saved_frame_coordinates(pilot, monkeypatch):
         assert centers == [(120, 205), (145, 205)]
         assert labels.shape == (actual_patches.shape[0],)
         torch.testing.assert_close(labels, patches.new_tensor(expected))
+
+
+def test_continuity_windows_keep_peaks_separate_by_companion(pilot, monkeypatch):
+    import learned_continuity_pilot as continuity
+
+    video = str(Path("same.avi").resolve())
+    centers = {"first.trx": (2, 2), "second.trx": (3, 3)}
+    targets = [
+        pilot.Target(
+            dict(video=video, companion=companion, fly=0, frame=frame, status="visible"),
+            (0, 0, 40, 40), None, None, "", 30, truth=centers[companion], fps=10,
+        )
+        for frame, companion in ((10, "first.trx"), (11, "second.trx"))
+    ]
+    comparison = SimpleNamespace(nframes=30)
+    monkeypatch.setattr(continuity.Comparison, "load", lambda path: comparison)
+    monkeypatch.setattr(
+        continuity, "measurement_frames", lambda comp: [np.array([], dtype=int)]
+    )
+
+    def fake_crops(requested, **context):
+        for target in requested:
+            yield target, target.row["companion"]
+
+    def fake_candidates(torch, detector, companion):
+        return [centers[companion]], None
+
+    monkeypatch.setattr(continuity, "pixel_crops", fake_crops)
+    monkeypatch.setattr(continuity, "candidate_inputs", fake_candidates)
+    detector = SimpleNamespace(eval=lambda: None)
+    rows = continuity.review_windows(
+        None, detector, targets, {"anchor_offsets": ()}, clip_residual=False,
+    )
+    assert [
+        (row["target_frame"], row["x"], row["y"], row["target_error_px"])
+        for row in rows if row["role"] == "target"
+    ] == [(10, 2, 2, 0.0), (11, 3, 3, 0.0)]
 
 
 def test_gap_context_uses_offline_measurements_and_repeats_target_when_missing(
