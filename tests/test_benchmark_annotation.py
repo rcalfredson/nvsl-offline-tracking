@@ -64,3 +64,22 @@ def test_annotation_saves_target_click_and_resumes_unlabeled_rows(pair, tmp_path
     selection.write_text(selection.read_text().replace(",1,4,", ",1,5,"))
     with pytest.raises(ValueError, match="does not match the selected rows"):
         tool.annotate(selection, output, scale=2)
+
+
+def test_seed_labels_follow_frame_keys_and_preserve_existing_annotations(tmp_path):
+    video, companion = str(tmp_path / "recording.avi"), str(tmp_path / "recording.offline.trx")
+    earlier = dict(video=video, companion=companion, fly="1", frame="4")
+    later = dict(video=video, companion=companion, fly="1", frame="5")
+    unmarked = dict(video=video, companion=companion, fly="1", frame="6")
+    seed = tmp_path / "seed.csv"
+    visible = dict(status="visible", x="44", y="80")
+    tool.save_labels(seed, (*tool.INPUT_FIELDS, *tool.LABEL_FIELDS),
+                     [dict(earlier, **visible), dict(later, status="no_fly"), unmarked])
+    rows = [later.copy(), unmarked.copy(), dict(earlier, **visible)]
+    assert tool.seed_labels(seed, rows) == 1
+    assert rows[0]["status"] == "no_fly"
+    assert "status" not in rows[1]
+    assert tool.seed_labels(seed, rows) == 0
+    rows[-1]["x"] = "47"
+    with pytest.raises(ValueError, match="conflicts"):
+        tool.seed_labels(seed, rows)

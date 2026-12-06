@@ -60,13 +60,49 @@ def load_labels(output, fields, rows):
     for current, saved in zip(rows, saved_rows):
         if any(current[key] != saved[key] for key in current):
             raise ValueError("Output CSV does not match the selected rows; use the original selection")
-        status, x, y = (saved[k] for k in ("status", "x", "y"))
-        if status == "visible":
-            if not all(math.isfinite(float(value)) for value in (x, y)):
-                raise ValueError("Visible labels require finite x and y coordinates")
-        elif status not in ("", "no_fly", "unclear") or x or y:
-            raise ValueError("Invalid annotation status or coordinates")
-        current.update(status=status, x=x, y=y)
+        current.update(label_values(saved))
+
+
+def label_values(row):
+    status, x, y = (row[key] for key in ("status", "x", "y"))
+    if status == "visible":
+        if not all(math.isfinite(float(value)) for value in (x, y)):
+            raise ValueError("Visible labels require finite x and y coordinates")
+    elif status not in ("", "no_fly", "unclear") or x or y:
+        raise ValueError("Invalid annotation status or coordinates")
+    return dict(status=status, x=x, y=y)
+
+
+def seed_labels(path, rows):
+    fields, seeds = read_rows(path)
+    if not set((*INPUT_FIELDS, *LABEL_FIELDS)) <= set(fields):
+        raise ValueError("Seed CSV must contain saved frame annotations")
+
+    def key(row):
+        return (str(Path(row["companion"]).resolve()), str(Path(row["video"]).resolve()),
+                int(row["fly"]), int(row["frame"]))
+
+    targets = {key(row): row for row in rows}
+    seen, updates = set(), []
+    for row in seeds:
+        identity = key(row)
+        if identity in seen:
+            raise ValueError(f"Duplicate frame in seed labels: {identity}")
+        seen.add(identity)
+        values = label_values(row)
+        if not values["status"]:
+            continue
+        target = targets.get(identity)
+        if target is None:
+            raise ValueError(f"Labeled seed frame does not match the selection: {identity}")
+        if target.get("status"):
+            if label_values(target) != values:
+                raise ValueError(f"Seed label conflicts with an existing annotation: {identity}")
+        else:
+            updates.append((target, values))
+    for target, values in updates:
+        target.update(values)
+    return len(updates)
 
 
 def save_labels(output, fields, rows):
@@ -121,7 +157,7 @@ def click_position(x, y, roi, scale):
     return left + x//scale, top + y//scale
 
 
-def annotate(selection, output, *, scale, outline_output=None):
+def annotate(selection, output, *, scale, outline_output=None, seed_path=None):
     selection, output = Path(selection).resolve(), Path(output).resolve()
     if output == selection or output.suffix.lower() != ".csv":
         raise ValueError("Choose a separate .csv file for annotations")
@@ -141,6 +177,14 @@ def annotate(selection, output, *, scale, outline_output=None):
             raise ValueError(f"Duplicate recording, fly, and frame: {key}")
         keys.add(key)
     load_labels(output, fields, rows)
+    if seed_path is not None:
+        seed_path = Path(seed_path).resolve()
+        if seed_path in (selection, output):
+            raise ValueError("Choose a separate CSV for seed labels")
+        imported = seed_labels(seed_path, rows)
+        if imported:
+            save_labels(output, fields, rows)
+            print(f"Imported {imported} labeled frames from {seed_path.name}", flush=True)
 
     outlines = {}
     drafts = {}
@@ -311,11 +355,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("selection", help="CSV with companion, fly, and frame columns")
     parser.add_argument("--output", required=True, help="Annotation CSV, reused to resume")
+    parser.add_argument("--seed-labels", type=Path, help="Import existing labels for a subset of selected frames")
     parser.add_argument("--outlines", type=Path, help="Separate outline CSV, reused to resume")
     parser.add_argument("--scale", type=int, choices=(1, 2, 3), default=2)
     args = parser.parse_args()
     try:
-        annotate(args.selection, args.output, outline_output=args.outlines, scale=args.scale)
+        annotate(args.selection, args.output, outline_output=args.outlines, scale=args.scale,
+                 seed_path=args.seed_labels)
     except (OSError, ValueError, cv2.error) as exc:
         parser.exit(2, f"error: {exc}\n")
 
