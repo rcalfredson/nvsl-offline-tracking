@@ -186,3 +186,40 @@ def test_player_loop_navigation_and_snapshot_without_a_desktop(pair, tmp_path, m
     assert len(displayed) == 4
     height, width = displayed[0][:2]
     assert resized == [(replay.WINDOW, 2500, round(2500*height/width))]
+
+
+def test_gap_review_opens_midpoint_and_navigates_cases_with_offline_context(pair, tmp_path, monkeypatch):
+    from nvsl_offline import gap_replay
+    from nvsl_offline.pipeline import csv_write
+    from nvsl_offline.recording import identity
+
+    comp, path, _ = pair
+    predictions = tmp_path / "predictions.csv"
+    rows = []
+    for start, stop, slot in [(1, 2, 0), (2, 5, 1)]:
+        for frame in range(start, stop):
+            rows.append(dict(batch="primary", gap_id=f"gap-{slot}", companion=str(path),
+                             video=str(comp.original.video), fly=slot, frame=frame,
+                             start=start, stop_exclusive=stop, decision="released_for_evaluation"))
+    csv_write(predictions, rows, list(rows[0]))
+    (tmp_path / "summary.json").write_text(json.dumps(dict(
+        predictions=identity(predictions, content_hash=True),
+        sources={str(path): dict(offline=identity(path, content_hash=True))},
+    )))
+    monkeypatch.setenv("DISPLAY", ":mock")
+    monkeypatch.setattr(cv2, "getBuildInformation", lambda: "GUI: MOCK\n")
+    for name in ("namedWindow", "resizeWindow", "imshow", "destroyAllWindows"):
+        monkeypatch.setattr(cv2, name, lambda *args: None)
+    monkeypatch.setattr(cv2, "getWindowProperty", lambda *args: 1)
+    keys = iter(map(ord, [".", "n", ",", "m", "p", "q"]))
+    monkeypatch.setattr(cv2, "waitKey", lambda delay: next(keys))
+    rendered = []
+    render = gap_replay.render_gap
+
+    def record(comparison, case, image, state, position, total, **options):
+        rendered.append((case.slot, state.index))
+        return render(comparison, case, image, state, position, total, **options)
+
+    monkeypatch.setattr(gap_replay, "render_gap", record)
+    assert gap_replay.review_gaps(tmp_path, context=1) == {"last_case": 1, "gap_id": "gap-0"}
+    assert rendered == [(0, 1), (0, 2), (1, 3), (1, 2), (1, 3), (0, 1)]

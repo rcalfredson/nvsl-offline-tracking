@@ -54,6 +54,12 @@ def parser():
     r.add_argument("--output", help="Export interval to a new .mp4 instead of opening the player")
     r.add_argument("--snapshot", help="Save start frame to a new .png instead of opening the player")
     r.add_argument("--snapshot-dir", default="runs/comparison-snapshots", help="Directory for the player's s key")
+    g = sub.add_parser("review-gaps", help="Replay scored learned gap cases with offline and proposal overlays")
+    g.add_argument("run", help="Scored pilot directory containing predictions.csv and summary.json")
+    g.add_argument("--batch", choices=["primary", "comparison", "targeted"], default="primary")
+    g.add_argument("--case", type=int, default=1, help="One-based starting case within the selected batch")
+    g.add_argument("--context", type=int, default=12, help="Saved frames to show on each side of a case")
+    g.add_argument("--scale", type=float, default=2., help="Chamber crop magnification")
     for command in (i, t):
         command.add_argument("--segmentation", choices=["components", "body_core"], default="components",
                              help="Foreground components or experimental body-core reconstruction")
@@ -93,6 +99,11 @@ def main(argv=None):
             settings = vars(args).copy()
             settings.pop("command")
             print(json.dumps(compare(**settings), indent=2))
+            return
+        if args.command == "review-gaps":
+            from .gap_replay import review_gaps
+            print(json.dumps(review_gaps(args.run, batch=args.batch, case=args.case,
+                                         context=args.context, scale=args.scale), indent=2))
             return
         if args.command == "audit":
             gap = None

@@ -131,6 +131,22 @@ first unlabeled row. An empty `status` means pending, while `no_fly` and
 
 ## Learned center backup pilot
 
+Review proposals from a scored gap pilot in the interactive player:
+
+```bash
+PYTHONPATH=src python -m nvsl_offline review-gaps path/to/scored
+```
+
+The player opens each sampled gap at its midpoint, paused, with 12 saved
+frames of context on each side. Use `n`/`p` to change cases, `,`/`.` to
+step, `m` to return to the midpoint, and Space to play. Green marks the
+saved offline center or its neighboring anchor positions, pink marks a
+learned proposal, and amber marks a proposal held for motion review. Press
+`v` to show the rival peak and `o` to hide or show the markers.
+`--batch comparison` opens the longer gaps. `--batch targeted` opens the
+targeted audit at each selected frame. Use the separate blind selection
+with `annotate_benchmark.py` for accuracy labels before viewing the proposals.
+
 The pilot reads a saved offline companion and attempts a center only for
 selected frames with a missing offline position. Each input is one
 native-resolution chamber slot from `compare`, including the calibrated
