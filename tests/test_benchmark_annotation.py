@@ -83,3 +83,46 @@ def test_seed_labels_follow_frame_keys_and_preserve_existing_annotations(tmp_pat
     rows[-1]["x"] = "47"
     with pytest.raises(ValueError, match="conflicts"):
         tool.seed_labels(seed, rows)
+
+
+def test_annotation_loads_only_the_recording_being_viewed(pair, tmp_path, monkeypatch):
+    comparison, companion, _ = pair
+    later = tmp_path / "later.offline.trx"
+    later.write_bytes(companion.read_bytes())
+    selection = tmp_path / "selection.csv"
+    selection.write_text(f"companion,fly,frame\n{companion.name},0,2\n{later.name},1,4\n")
+    output = tmp_path / "labels.csv"
+    opened = []
+    original_load = tool.Comparison.load
+
+    def load(path):
+        opened.append(Path(path))
+        return original_load(path)
+
+    monkeypatch.setattr(tool.Comparison, "load", load)
+    monkeypatch.setenv("DISPLAY", ":mock")
+    monkeypatch.setattr(cv2, "getBuildInformation", lambda: "GUI: MOCK")
+    for name in ("namedWindow", "setMouseCallback", "destroyAllWindows", "imshow"):
+        monkeypatch.setattr(cv2, name, lambda *args: None)
+    monkeypatch.setattr(cv2, "getWindowProperty", lambda *args: 1)
+
+    def interact(keys):
+        inputs = iter(map(ord, keys))
+        monkeypatch.setattr(cv2, "waitKey", lambda delay: next(inputs))
+        tool.annotate(selection, output, scale=1)
+
+    interact("aq")
+    assert opened == [companion]
+    _, saved = tool.read_rows(output)
+    assert saved[1]["video"] == ""
+    fields, expected = tool.read_selection(selection)
+    for row in expected:
+        row["video"] = str(comparison.original.video)
+    tool.load_labels(output, fields, expected)
+    assert expected[1]["status"] == ""
+
+    interact("uq")
+    assert opened == [companion, later]
+    _, saved = tool.read_rows(output)
+    assert [row["status"] for row in saved] == ["no_fly", "unclear"]
+    assert all(row["video"] == str(comparison.original.video) for row in saved)

@@ -58,9 +58,16 @@ def load_labels(output, fields, rows):
     if saved_fields != fields or len(saved_rows) != len(rows):
         raise ValueError("Output CSV does not match the selection")
     for current, saved in zip(rows, saved_rows):
-        if any(current[key] != saved[key] for key in current):
+        if any(current[key] != saved[key] for key in current if key != "video"):
             raise ValueError("Output CSV does not match the selected rows; use the original selection")
-        current.update(label_values(saved))
+        values = label_values(saved)
+        video = saved["video"]
+        if ((values["status"] and not video)
+                or (video and current.get("video", video) != video)):
+            raise ValueError("Output CSV does not match the selected video")
+        if video:
+            current["video"] = video
+        current.update(values)
 
 
 def label_values(row):
@@ -79,8 +86,7 @@ def seed_labels(path, rows):
         raise ValueError("Seed CSV must contain saved frame annotations")
 
     def key(row):
-        return (str(Path(row["companion"]).resolve()), str(Path(row["video"]).resolve()),
-                int(row["fly"]), int(row["frame"]))
+        return str(Path(row["companion"]).resolve()), int(row["fly"]), int(row["frame"])
 
     targets = {key(row): row for row in rows}
     seen, updates = set(), []
@@ -95,11 +101,16 @@ def seed_labels(path, rows):
         target = targets.get(identity)
         if target is None:
             raise ValueError(f"Labeled seed frame does not match the selection: {identity}")
+        if not row["video"]:
+            raise ValueError(f"Labeled seed frame has no source video: {identity}")
+        video = str(Path(row["video"]).resolve())
+        if target.get("video", video) != video:
+            raise ValueError(f"Seed label does not match the selected video: {identity}")
         if target.get("status"):
             if label_values(target) != values:
                 raise ValueError(f"Seed label conflicts with an existing annotation: {identity}")
         else:
-            updates.append((target, values))
+            updates.append((target, dict(values, video=video)))
     for target, values in updates:
         target.update(values)
     return len(updates)
@@ -162,20 +173,13 @@ def annotate(selection, output, *, scale, outline_output=None, seed_path=None):
     if output == selection or output.suffix.lower() != ".csv":
         raise ValueError("Choose a separate .csv file for annotations")
     fields, rows = read_selection(selection)
-    # Validate each source once before starting the annotation session.
-    comparisons = lru_cache(maxsize=2)(Comparison.load)
-    keys = set()
-    for row in sorted(rows, key=lambda item: item["companion"]):
-        comp = comparisons(row["companion"])
-        fly, frame = int(row["fly"]), int(row["frame"])
-        comp.crop(fly)
-        if frame >= comp.nframes:
-            raise ValueError(f"Frame {frame} is outside {comp.original.video.name}")
-        row["video"] = str(comp.original.video)
-        key = (row["video"], fly, frame)
-        if key in keys:
-            raise ValueError(f"Duplicate recording, fly, and frame: {key}")
-        keys.add(key)
+    by_companion, selected_frames = {}, set()
+    for row in rows:
+        key = (row["companion"], row["fly"], row["frame"])
+        if key in selected_frames:
+            raise ValueError(f"Duplicate companion, fly, and frame: {key}")
+        selected_frames.add(key)
+        by_companion.setdefault(row["companion"], []).append(row)
     load_labels(output, fields, rows)
     if seed_path is not None:
         seed_path = Path(seed_path).resolve()
@@ -204,6 +208,26 @@ def annotate(selection, output, *, scale, outline_output=None, seed_path=None):
         raise ValueError("Annotation requires GUI-enabled OpenCV")
     if os.name == "posix" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise ValueError("Annotation requires a desktop display")
+
+    source_frames = {}
+
+    @lru_cache(maxsize=2)
+    def comparisons(companion):
+        comp = Comparison.load(companion)
+        video = str(comp.original.video)
+        # Validate source identity and bounds when the annotator first needs the recording.
+        for row in by_companion[companion]:
+            fly, frame = int(row["fly"]), int(row["frame"])
+            comp.crop(fly)
+            if frame >= comp.nframes:
+                raise ValueError(f"Frame {frame} is outside {comp.original.video.name}")
+            if row.get("video", video) != video:
+                raise ValueError(f"Saved annotation does not match the source video: {video}")
+            key = (video, fly, frame)
+            if source_frames.setdefault(key, companion) != companion:
+                raise ValueError(f"Duplicate recording, fly, and frame: {key}")
+            row["video"] = video
+        return comp
 
     if outline_output is None:
         index = next((i for i, row in enumerate(rows) if not row.get("status")), 0)
