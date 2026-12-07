@@ -128,6 +128,9 @@ is too large for your display.
 Rerun the same command with the same selection and output to resume at the
 first unlabeled row. An empty `status` means pending, while `no_fly` and
 `unclear` are explicit labels. Use one annotation session per output CSV.
+For gap pilot selections, add `--case 157` to open the first unlabeled frame
+in workbook case 157. If the case is complete, the annotator opens its first
+frame. Use `--item 120` to open exactly item 120 in the displayed sequence.
 
 ## Learned center backup pilot
 

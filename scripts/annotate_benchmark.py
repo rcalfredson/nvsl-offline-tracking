@@ -168,7 +168,30 @@ def click_position(x, y, roi, scale):
     return left + x//scale, top + y//scale
 
 
-def annotate(selection, output, *, scale, outline_output=None, seed_path=None):
+def start_index(rows, *, case=None, item=None, outlines=None):
+    if item is not None:
+        if not 1 <= item <= len(rows):
+            raise ValueError(f"Item {item} is outside the annotation sequence (1 to {len(rows)})")
+        return item - 1
+    candidates = range(len(rows))
+    if case is not None:
+        matches = {}
+        for i, row in enumerate(rows):
+            gap_id = row.get("gap_id", "")
+            _, separator, number = gap_id.rpartition("-")
+            if separator and number.isdecimal() and int(number) == case:
+                matches.setdefault(gap_id, []).append(i)
+        if not matches:
+            raise ValueError(f"Case {case} is not in the annotation selection")
+        if len(matches) != 1:
+            raise ValueError(f"Case {case} is ambiguous in this annotation selection")
+        candidates = sorted(next(iter(matches.values())), key=lambda i: int(rows[i]["frame"]))
+    if outlines is None:
+        return next((i for i in candidates if not rows[i].get("status")), candidates[0])
+    return next((i for i in candidates if outline_key(rows[i]) not in outlines), candidates[0])
+
+
+def annotate(selection, output, *, scale, outline_output=None, seed_path=None, case=None, item=None):
     selection, output = Path(selection).resolve(), Path(output).resolve()
     if output == selection or output.suffix.lower() != ".csv":
         raise ValueError("Choose a separate .csv file for annotations")
@@ -229,13 +252,7 @@ def annotate(selection, output, *, scale, outline_output=None, seed_path=None):
             row["video"] = video
         return comp
 
-    if outline_output is None:
-        index = next((i for i, row in enumerate(rows) if not row.get("status")), 0)
-    else:
-        index = next(
-            (i for i, row in enumerate(rows) if outline_key(row) not in outlines),
-            0
-        )
+    index = start_index(rows, case=case, item=item, outlines=outlines if outline_output is not None else None)
 
     offset = 0
     overlay = False
@@ -297,8 +314,11 @@ def annotate(selection, output, *, scale, outline_output=None, seed_path=None):
                                        cv2.BORDER_CONSTANT, value=(0, 0, 0))
             status = row.get("status") or "unlabeled"
             view = f"target {target}" if not offset else f"context {frame} (target {target})"
+            position = f"{index+1}/{len(rows)}"
+            if row.get("gap_id"):
+                position += f"  {row['gap_id']}"
             lines = [
-                f"{index+1}/{len(rows)}  {comp.original.video.name}  fly {fly}",
+                f"{position}  {comp.original.video.name}  fly {fly}",
                 f"{view} | {status}" + (" | tracker centers on" if overlay else ""),
                 "Click: visible   a: no fly   u: unclear   x: clear   q: quit",
                 "n/p: next/prev target   ,/.: context   t: target   o: overlays",
@@ -380,12 +400,17 @@ def main():
     parser.add_argument("selection", help="CSV with companion, fly, and frame columns")
     parser.add_argument("--output", required=True, help="Annotation CSV, reused to resume")
     parser.add_argument("--seed-labels", type=Path, help="Import existing labels for a subset of selected frames")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--case", type=int, help="Open a numbered gap case at its first unlabeled frame")
+    start.add_argument("--item", type=int, help="Open an exact one-based position in the annotation sequence")
     parser.add_argument("--outlines", type=Path, help="Separate outline CSV, reused to resume")
     parser.add_argument("--scale", type=int, choices=(1, 2, 3), default=2)
     args = parser.parse_args()
+    if args.case is not None and args.case < 1:
+        parser.error("--case must be positive")
     try:
         annotate(args.selection, args.output, outline_output=args.outlines, scale=args.scale,
-                 seed_path=args.seed_labels)
+                 seed_path=args.seed_labels, case=args.case, item=args.item)
     except (OSError, ValueError, cv2.error) as exc:
         parser.exit(2, f"error: {exc}\n")
 

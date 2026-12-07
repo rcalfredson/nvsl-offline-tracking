@@ -126,3 +126,24 @@ def test_annotation_loads_only_the_recording_being_viewed(pair, tmp_path, monkey
     _, saved = tool.read_rows(output)
     assert [row["status"] for row in saved] == ["no_fly", "unclear"]
     assert all(row["video"] == str(comparison.original.video) for row in saved)
+
+
+def test_start_case_uses_gap_number_and_first_unlabeled_frame():
+    rows = [
+        dict(gap_id="primary-0033", frame="11"),
+        dict(gap_id="primary-0157", frame="1586"),
+        dict(gap_id="primary-0157", frame="1583", status="visible"),
+        dict(gap_id="primary-0157", frame="1584"),
+    ]
+    assert tool.start_index(rows) == 0
+    assert tool.start_index(rows, case=157) == 3
+    assert tool.start_index(rows, item=3) == 2  # Open this item even though it is already labeled.
+    assert tool.start_index(rows, item=4) == 3
+    for item in (0, 5):
+        with pytest.raises(ValueError, match="outside the annotation sequence"):
+            tool.start_index(rows, item=item)
+    rows[1].update(status="visible")
+    rows[3].update(status="unclear")
+    assert tool.start_index(rows, case=157) == 2
+    with pytest.raises(ValueError, match="Case 2 is not"):
+        tool.start_index(rows, case=2)
