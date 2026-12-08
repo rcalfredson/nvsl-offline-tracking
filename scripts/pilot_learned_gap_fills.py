@@ -5,8 +5,10 @@ from collections import Counter
 import csv
 import json
 import math
+import os
 from pathlib import Path
 import random
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -51,9 +53,9 @@ def gap_bounds(finite):
     return zip(edges[::2], edges[1::2], strict=True)
 
 
-def supported(anchors, start, stop):
+def supported(anchors, start, stop, *, policy=POLICY):
     before, after = anchors
-    radius = POLICY["anchor_radius_frames"]
+    radius = policy["anchor_radius_frames"]
     return (None not in before + after and len(set(before)) == len(set(after)) == 3
             and before[0] == start - 1 and after[0] == stop
             and start - before[-1] <= radius and after[-1] - (stop - 1) <= radius)
@@ -65,14 +67,14 @@ def gap_pool(companion):
     return str(Path(video).resolve()), *eligible_gap_pools(raw)
 
 
-def eligible_gap_pools(raw):
+def eligible_gap_pools(raw, *, policy=POLICY, minimum=1):
     quality = raw["tracking_quality"]
     finite = np.isfinite(raw["x"]) & np.isfinite(raw["y"])
     measured = finite & np.isin(quality["status"], [
         quality["status_codes"][name] for name in ("observed", "recovered")
     ])
     permitted = np.isin(quality["reason"], [
-        code for name, code in quality["reason_codes"].items() if name in POLICY["reasons"]
+        code for name, code in quality["reason_codes"].items() if name in policy["reasons"]
     ])
     primary, comparison = [], []
     for slot, slot_finite in enumerate(finite):
@@ -81,13 +83,13 @@ def eligible_gap_pools(raw):
             continue
         for start, stop in gap_bounds(slot_finite):
             length = stop - start
-            if (length > POLICY["comparison_cap"] or start == 0 or stop == len(slot_finite)
+            if (not minimum <= length <= policy["comparison_cap"] or start == 0 or stop == len(slot_finite)
                     or not measured[slot, start-1] or not measured[slot, stop]
                     or not permitted[slot, start:stop].any()):
                 continue
-            anchors = gap_anchors(frames, start, POLICY["anchor_offsets"])
-            if supported(anchors, start, stop):
-                pool = primary if length <= POLICY["primary_cap"] else comparison
+            anchors = gap_anchors(frames, start, policy["anchor_offsets"])
+            if supported(anchors, start, stop, policy=policy):
+                pool = primary if length <= policy["primary_cap"] else comparison
                 pool.append((slot, int(start), int(stop)))
     return primary, comparison
 
@@ -172,14 +174,14 @@ def plan(args):
 
 
 def score_case(row, comp, torch, model, background, options, *, measurements=None,
-               reader_factory=CachedFrameReader):
+               reader_factory=CachedFrameReader, policy=POLICY, device="cpu", timings=None):
     batch = row["batch"]
     slot, start, stop = (int(row[key]) for key in ("fly", "start", "stop_exclusive"))
     if str(comp.original.video) != row["video"] or not 0 <= start < stop <= comp.nframes:
         raise ValueError("The draw does not match the recording")
     roi = comp.crop(slot)
     measured = (measurement_frames(comp) if measurements is None else measurements)[slot]
-    anchors = gap_anchors(measured, start, POLICY["anchor_offsets"])
+    anchors = gap_anchors(measured, start, policy["anchor_offsets"])
     gap_start, gap_stop = start, stop
     if batch == "targeted" and source_center(comp.variant, slot, start) is None:
         x, y = (comp.variant.arrays[key][slot] for key in ("x", "y"))
@@ -187,11 +189,11 @@ def score_case(row, comp, torch, model, background, options, *, measurements=Non
         index = finite.searchsorted(start)
         gap_start = int(finite[index-1]) + 1 if index else 0
         gap_stop = int(finite[index]) if index < len(finite) else comp.nframes
-    supported_gap = supported(anchors, gap_start, gap_stop)
+    supported_gap = supported(anchors, gap_start, gap_stop, policy=policy)
     before, after = (source_center(comp.variant, slot, side[0]) if side[0] is not None else
                      (None, None) for side in anchors)
-    cap = POLICY["primary_cap"] if batch == "primary" else POLICY["comparison_cap"]
-    minimum = 1 if batch == "primary" else POLICY["primary_cap"] + 1
+    cap = policy["primary_cap"] if batch == "primary" else policy["comparison_cap"]
+    minimum = 1 if batch == "primary" else policy["primary_cap"] + 1
     if batch != "targeted" and not (supported_gap and minimum <= stop - start <= cap):
         raise ValueError("The draw no longer meets the gap support policy")
     rows, targets = {}, []
@@ -209,19 +211,25 @@ def score_case(row, comp, torch, model, background, options, *, measurements=Non
             batch=batch, gap_id=f"{batch}-{int(row['draw']):04d}", video=row["video"], companion=row["companion"],
             fly=slot, frame=frame, timestamp=float(comp.original.ts[frame]), start=gap_start,
             stop_exclusive=gap_stop, primary_policy_eligible=(
-                offline is None and supported_gap and gap_stop - gap_start <= POLICY["primary_cap"]
-                and reason in POLICY["reasons"]),
+                offline is None and supported_gap and gap_stop - gap_start <= policy["primary_cap"]
+                and reason in policy["reasons"]),
             offline_reason=reason, offline_status=comp.provenance(slot, frame), decision=decision,
             previous_context_frames=" ".join(str(i) for i in anchors[0] if i is not None),
             next_context_frames=" ".join(str(i) for i in anchors[1] if i is not None),
             before_x=before[0], before_y=before[1], after_x=after[0], after_y=after[1],
             roi=json.dumps(roi),
         )
-        if offline is None and reason not in UNAVAILABLE and (batch == "targeted" or reason in POLICY["reasons"]):
+        if offline is None and reason not in UNAVAILABLE and (batch == "targeted" or reason in policy["reasons"]):
             targets.append(Target(rows[frame], roi, None, None, reason, comp.nframes,
                                   anchors=anchors, residual_background=background))
     for target, pixels in pixel_crops(targets, reader_factory=reader_factory, **options):
-        heat, logit = model(image_tensor(torch, pixels))
+        started = monotonic() if timings is not None else None
+        heat, logit = model(image_tensor(torch, pixels).to(device))
+        # Blocking copies finish the CUDA forward before stopping the timer.
+        heat, logit = heat.cpu(), logit.cpu()
+        if timings is not None:
+            timings["inference_seconds"] += monotonic() - started
+            timings["inference_frames"] += 1
         if not torch.isfinite(logit):
             raise ValueError("The detector returned a nonfinite localizability score")
         peaks = proposals(heat.numpy(), roi)
@@ -238,20 +246,28 @@ def score_case(row, comp, torch, model, background, options, *, measurements=Non
         if len(peaks) > 1:
             rival = peaks[1]
             row.update(rival_x=rival.center[0], rival_y=rival.center[1], rival_relative_heat=rival.relative_heat)
-        if score >= POLICY["cutoff"]:
+        if score >= policy["cutoff"]:
             if batch == "targeted":
                 row["decision"] = ("targeted_held_motion"
-                                   if row["primary_policy_eligible"] and speed > POLICY["hold_speed_px_per_second"]
+                                   if row["primary_policy_eligible"] and speed > policy["hold_speed_px_per_second"]
                                    else "targeted_above_cutoff")
-            elif speed > POLICY["hold_speed_px_per_second"]:
+            elif speed > policy["hold_speed_px_per_second"]:
                 row["decision"] = "held_motion"
             else:
                 row.update(decision="released_for_evaluation", backup_x=top.center[0], backup_y=top.center[1])
     return list(rows.values())
 
 
-def load_frozen_detector(checkpoint, threads):
+def load_frozen_detector(checkpoint, threads, device="cpu"):
+    if device == "cuda":
+        # Required by deterministic CUDA operations on applicable cuBLAS versions.
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch = init_torch(threads, seed=7)
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError("CUDA requested but unavailable in this PyTorch environment")
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     options = dict(anchor_offsets=tuple(state.get("anchor_offsets", ())),
                    background_residual=state.get("background_residual", False),
@@ -264,7 +280,7 @@ def load_frozen_detector(checkpoint, threads):
     model = build_model(torch, **options)
     model.load_state_dict(state["state"])
     model.eval()
-    return torch, model, dict(options, clip_residual=False)
+    return torch, model.to(device), dict(options, clip_residual=False)
 
 
 def score(args):
