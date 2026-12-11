@@ -19,6 +19,7 @@ WINDOW = "Learned gap review"
 PROPOSAL_COLOR = (255, 90, 235)
 HELD_COLOR = (30, 185, 255)
 RIVAL_COLOR = (255, 225, 70)
+MANUAL_COLOR = (240, 240, 240)
 TEXT = (235, 235, 235)
 HELP = "n/p next/previous case   m midpoint   ,/. step   Space play   o overlays   v rival   q quit"
 
@@ -97,7 +98,8 @@ def render_gap(comparison, case, image, state, position, total, *, scale, overla
     shown = comparison.variant.arrays
     offline = (shown["x"][case.slot, frame], shown["y"][case.slot, frame])
     has_offline = np.isfinite(offline).all()
-    proposal = csv_center(row, "candidate_x", "candidate_y")
+    proposal = csv_center(row, "backup_x", "backup_y") or csv_center(row, "candidate_x", "candidate_y")
+    manual = csv_center(row, "manual_x", "manual_y")
     decision = row.get("decision", "")
     held = decision in ("held_motion", "targeted_held_motion")
     accepted = decision in ("released_for_evaluation", "targeted_above_cutoff")
@@ -122,6 +124,8 @@ def render_gap(comparison, case, image, state, position, total, *, scale, overla
                 cv2.drawMarker(crop, point(alternate), RIVAL_COLOR, cv2.MARKER_TILTED_CROSS, 15, 2, cv2.LINE_AA)
         if has_offline:
             cv2.drawMarker(crop, point(offline), VARIANT_COLOR, cv2.MARKER_CROSS, 15, 2, cv2.LINE_AA)
+        if manual is not None:
+            cv2.circle(crop, point(manual), 10, MANUAL_COLOR, 2, cv2.LINE_AA)
 
     image_bottom = 56 + crop.shape[0]
     canvas = np.full((image_bottom+92, max(610, crop.shape[1]), 3), 24, np.uint8)
@@ -141,11 +145,15 @@ def render_gap(comparison, case, image, state, position, total, *, scale, overla
     learned_text = f"Learned: {decision.replace('_', ' ') if row else 'outside sampled frames'}"
     if row.get("localizable_score"):
         learned_text += f"  |  score {float(row['localizable_score']):.5f}"
+    if row.get("error_px"):
+        learned_text += f"  |  error {float(row['error_px']):.2f} px"
     if rival and row.get("rival_relative_heat"):
         learned_text += f"  |  rival heat {float(row['rival_relative_heat']):.3f}"
     fit_text(canvas, learned_text, (8, image_bottom+39), color, .47)
-    fit_text(canvas, state.notice or ("Green: offline and anchors   Pink: proposed   "
-                                     "Amber: held   Gray: below cutoff   Cyan: rival"),
+    legend = ("White ring: manual   Pink cross: released   Green: offline and anchors"
+              if "manual_status" in row else
+              "Green: offline and anchors   Pink: proposed   Amber: held   Gray: below cutoff   Cyan: rival")
+    fit_text(canvas, state.notice or legend,
              (8, image_bottom+59), TEXT, .42)
     fit_text(canvas, HELP, (8, image_bottom+79), TEXT, .44)
     return canvas
