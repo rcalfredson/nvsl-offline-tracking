@@ -373,7 +373,7 @@ def assess(args):
     load_labels(args.labels, fields, labels)
     by_key = {target_key(row): row for row in labels}
     counts, released_gaps, failed_gaps = Counter(), set(), set()
-    outcomes = []
+    outcomes, errors = [], []
     for row in predictions:
         label = by_key[target_key(row)]
         status = label.get("status", "")
@@ -387,6 +387,7 @@ def assess(args):
             outcome = status or "unlabeled"
             if truth is not None:
                 error = math.dist(truth, (float(row["backup_x"]), float(row["backup_y"])))
+                errors.append(error)
                 outcome = "correct" if error <= POLICY["accuracy_radius_px"] else "wrong_center"
             if outcome in ("no_fly", "wrong_center"):
                 failed_gaps.add(row["gap_id"])
@@ -395,7 +396,8 @@ def assess(args):
                              manual_y=label.get("y"), error_px=error, outcome=outcome))
     n, failures = len(released_gaps), len(failed_gaps)
     pending = counts["unclear"] + counts["unlabeled"]
-    bound = -math.expm1(math.log(.05)/n) if n and not failures and not pending else None
+    random_sample = summary.get("random_sample", True)
+    bound = -math.expm1(math.log(.05)/n) if random_sample and n and not failures and not pending else None
     passed = (n >= summary["target"] and bound is not None and bound < .01
               and not summary["technical_failures"].get(batch, 0))
     out = create_run(args.output)
@@ -404,6 +406,9 @@ def assess(args):
     json_write(out / "assessment.json", dict(
         labels=identity(args.labels, content_hash=True), predictions=summary["predictions"], batch=batch,
         counts=counts, released_gaps=n, failed_gaps=failures, pending_frames=pending,
+        random_sample=random_sample,
+        median_error_px=float(np.median(errors)) if errors else None,
+        p95_error_px=float(np.percentile(errors, 95)) if errors else None,
         one_sided_95_upper_if_zero_failures=bound, meets_random_sample_standard=passed,
         visible_recovery=counts["released_correct"]/counts["visible"] if counts["visible"] else None,
         wrong_release_fraction=(counts["released_wrong_center"] + counts["released_no_fly"]) /
