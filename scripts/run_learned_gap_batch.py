@@ -26,13 +26,17 @@ from pilot_learned_gap_fills import (
 )
 
 
+MAX_GAP_LENGTH = 45
+
+
 class RecoveryReader:
     """Cache intact frames in their original numbering during the audited AVI decode."""
 
-    def __init__(self, comp, gap):
+    def __init__(self, comp, gap, *, maxsize=64):
         info = VideoInfo(comp.width, comp.height, comp.fps, comp.nframes)
         self.stream = recovered_frames(comp.original.video, info, AviDecodeGap(**gap))
         self.cache = OrderedDict()
+        self.maxsize = maxsize
 
     def read(self, index):
         if index not in self.cache:
@@ -40,7 +44,7 @@ class RecoveryReader:
                 raise ValueError(f"Cannot recover saved frame {index} in the audited AVI")
             for frame, image in self.stream:
                 self.cache[frame] = image
-                if len(self.cache) > 64:
+                if len(self.cache) > self.maxsize:
                     self.cache.popitem(last=False)
                 if frame >= index:
                     break
@@ -98,7 +102,7 @@ def initialize(checkpoint, threads, device):
     detector = load_frozen_detector(checkpoint, threads, device)
 
 
-def score_recording(job, output, policy, minimum, length_labels, device, profile):
+def score_recording(job, output, policy, minimum, length_labels, device, profile, fly):
     start_time = monotonic()
     torch, model, options = detector
     offline = job["companion"]
@@ -113,11 +117,16 @@ def score_recording(job, output, policy, minimum, length_labels, device, profile
     if sources["background"]["sha256"] != background_source["sha256"]:
         raise ValueError("Background changed since it was audited")
     primary, comparison = eligible_gap_pools(comp.variant.raw, policy=policy, minimum=minimum)
-    gaps = sorted(primary + comparison, key=lambda gap: (gap[1], gap[0]))
+    if fly is not None:
+        comp.crop(fly)
+    gaps = sorted((gap for gap in primary + comparison if fly is None or gap[0] == fly),
+                  key=lambda gap: (gap[1], gap[0]))
     measurements = measurement_frames(comp)
     recovery = comp.variant.raw["tracking_metadata"].get("decode_gap")
-    reader = (RecoveryReader(comp, recovery) if recovery else
-              CachedFrameReader(comp.original.video, maxsize=64)) if gaps else None
+    # Overlapping gaps in different slots can revisit frames behind the latest anchor.
+    maxsize = max(64, policy["comparison_cap"] + 2 * policy["anchor_radius_frames"])
+    reader = (RecoveryReader(comp, recovery, maxsize=maxsize) if recovery else
+              CachedFrameReader(comp.original.video, maxsize=maxsize)) if gaps else None
     timings = dict(inference_seconds=0.0, inference_frames=0, frame_read_seconds=0.0) if profile else None
     shared = SharedReader(reader, timings) if reader is not None else None
     counts = {slot: Counter(total_frames=comp.nframes, offline_missing=int(np.count_nonzero(
@@ -201,6 +210,8 @@ def run(args):
         plan = dict(freeze(args.inventory, args.checkpoint, policy), package_sha256=runtime["package_sha256"],
                     gap_range=[minimum, maximum], device=args.device, workers=args.workers,
                     threads=args.threads, profile=args.profile)
+        if args.fly is not None:
+            plan["fly"] = args.fly
         if plan_path.exists():
             if json.loads(plan_path.read_text())["inputs"] != plan:
                 raise ValueError("Batch inputs changed. Choose a fresh output directory.")
@@ -226,7 +237,7 @@ def run(args):
                                  initializer=initialize,
                                  initargs=(plan["checkpoint"]["path"], args.threads, args.device)) as pool:
             submitted = {pool.submit(score_recording, job, recordings, policy, minimum, length_labels,
-                                     args.device, args.profile): job for job in jobs}
+                                     args.device, args.profile, args.fly): job for job in jobs}
             for future in as_completed(submitted):
                 job = submitted[future]
                 try:
@@ -252,13 +263,15 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--gap-range", type=int, nargs=2, metavar=("MIN", "MAX"), default=(1, 15),
                         help="Inclusive gap-length range in frames (default: 1 15)")
+    parser.add_argument("--fly", type=int, choices=range(4),
+                        help="Score only this physical fly slot (default: all slots)")
     parser.add_argument("--profile", action="store_true",
                         help="Record frame read and inference time per recording")
     args = parser.parse_args()
     if min(args.workers, args.threads) < 1:
         parser.error("--workers and --threads must be positive")
-    if not 1 <= args.gap_range[0] <= args.gap_range[1] <= 30:
-        parser.error("--gap-range must satisfy 1 <= MIN <= MAX <= 30")
+    if not 1 <= args.gap_range[0] <= args.gap_range[1] <= MAX_GAP_LENGTH:
+        parser.error(f"--gap-range must satisfy 1 <= MIN <= MAX <= {MAX_GAP_LENGTH}")
     try:
         run(args)
     except (OSError, ValueError) as exc:
